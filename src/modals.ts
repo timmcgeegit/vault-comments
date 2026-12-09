@@ -1,0 +1,384 @@
+import {
+	type App,
+	Component,
+	MarkdownRenderer,
+	Modal,
+	Notice,
+} from "obsidian";
+import { authorColorIndex, authorInitials, formatDisplayTime } from "./format";
+import type { CommentStore } from "./store";
+import type { CommentThread } from "./types";
+
+export interface NewCommentModalOptions {
+	notePath: string;
+	authorName: string;
+	hasConfiguredAuthor: boolean;
+	initialAnchor?: string;
+	contextBefore?: string;
+	contextAfter?: string;
+	heading?: string;
+	onOpenSettings: () => void;
+	onSubmit: (payload: {
+		body: string;
+		anchor?: string;
+		contextBefore?: string;
+		contextAfter?: string;
+		heading?: string;
+	}) => Promise<void>;
+}
+
+export class NewCommentModal extends Modal {
+	private options: NewCommentModalOptions;
+	private anchorValue: string;
+	private bodyValue = "";
+	private submitting = false;
+
+	constructor(app: App, options: NewCommentModalOptions) {
+		super(app);
+		this.options = options;
+		this.anchorValue = options.initialAnchor?.trim() ?? "";
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass("vc-modal");
+
+		contentEl.createEl("h3", {
+			text: this.anchorValue ? "Add comment on selection" : "Add comment",
+			cls: "vc-modal-title",
+		});
+
+		const metaRow = contentEl.createDiv({ cls: "vc-modal-meta" });
+		const authorPill = metaRow.createSpan({ cls: "vc-author-inline" });
+		const avatar = authorPill.createSpan({
+			cls: `vc-avatar vc-avatar-c${authorColorIndex(this.options.authorName)}`,
+			text: authorInitials(this.options.authorName),
+		});
+		avatar.setAttribute("aria-hidden", "true");
+		authorPill.createSpan({ text: `Commenting as ${this.options.authorName}` });
+
+		if (!this.options.hasConfiguredAuthor) {
+			const setBtn = metaRow.createEl("button", {
+				text: "Set your name",
+				cls: "vc-link-btn",
+				attr: { type: "button" },
+			});
+			setBtn.addEventListener("click", () => {
+				this.close();
+				this.options.onOpenSettings();
+			});
+		}
+
+		// Anchor quote preview (if selected text was captured)
+		if (this.anchorValue) {
+			const quoteWrap = contentEl.createDiv({ cls: "vc-modal-anchor" });
+			const quoteHeader = quoteWrap.createDiv({ cls: "vc-modal-anchor-header" });
+			quoteHeader.createSpan({ text: "Quoted text", cls: "vc-modal-anchor-label" });
+			const clearBtn = quoteHeader.createEl("button", {
+				text: "Make note-level",
+				cls: "vc-link-btn",
+				attr: { type: "button" },
+			});
+			const quoteBlock = quoteWrap.createEl("blockquote", {
+				text: this.anchorValue,
+				cls: "vc-quote-preview",
+			});
+			clearBtn.addEventListener("click", () => {
+				this.anchorValue = "";
+				quoteWrap.remove();
+			});
+			// Keep reference used
+			void quoteBlock;
+		}
+
+		const textarea = contentEl.createEl("textarea", {
+			cls: "vc-textarea",
+			attr: {
+				rows: "4",
+				placeholder: "Write a comment (Markdown and [[wikilinks]] supported)...",
+			},
+		});
+
+		textarea.addEventListener("input", () => {
+			this.bodyValue = textarea.value;
+		});
+
+		const doSubmit = async () => {
+			if (this.submitting) return;
+			const trimmed = this.bodyValue.trim();
+			if (!trimmed) {
+				new Notice("Please enter a comment before saving.");
+				textarea.focus();
+				return;
+			}
+			this.submitting = true;
+			submitBtn.disabled = true;
+			submitBtn.textContent = "Saving...";
+			try {
+				await this.options.onSubmit({
+					body: trimmed,
+					anchor: this.anchorValue || undefined,
+					contextBefore: this.anchorValue ? this.options.contextBefore : undefined,
+					contextAfter: this.anchorValue ? this.options.contextAfter : undefined,
+					heading: this.options.heading,
+				});
+				this.close();
+			} catch (err) {
+				console.error("[Vault Comments] Failed saving comment:", err);
+				new Notice("Could not save comment. Check console for details.");
+				this.submitting = false;
+				submitBtn.disabled = false;
+				submitBtn.textContent = "Add comment";
+			}
+		};
+
+		textarea.addEventListener("keydown", (evt) => {
+			if ((evt.metaKey || evt.ctrlKey) && evt.key === "Enter") {
+				evt.preventDefault();
+				void doSubmit();
+			}
+		});
+
+		const actions = contentEl.createDiv({ cls: "vc-modal-actions" });
+		actions.createSpan({
+			text: "Tip: Ctrl/Cmd + Enter to post",
+			cls: "vc-hint-text",
+		});
+
+		const btnGroup = actions.createDiv({ cls: "vc-btn-group" });
+		const cancelBtn = btnGroup.createEl("button", {
+			text: "Cancel",
+			attr: { type: "button" },
+		});
+		cancelBtn.addEventListener("click", () => this.close());
+
+		const submitBtn = btnGroup.createEl("button", {
+			text: "Add comment",
+			cls: "mod-cta",
+			attr: { type: "button" },
+		});
+		submitBtn.addEventListener("click", () => {
+			void doSubmit();
+		});
+
+		window.setTimeout(() => textarea.focus(), 20);
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
+export interface ThreadDetailModalOptions {
+	notePath: string;
+	threadId: string;
+	store: CommentStore;
+	getAuthorName: () => string;
+}
+
+export class ThreadDetailModal extends Modal {
+	private options: ThreadDetailModalOptions;
+	private renderComponent: Component | null = null;
+	private unsubscribeStore: (() => void) | null = null;
+	private confirmDeleteThread = false;
+
+	constructor(app: App, options: ThreadDetailModalOptions) {
+		super(app);
+		this.options = options;
+	}
+
+	onOpen(): void {
+		this.contentEl.addClass("vc-modal", "vc-thread-modal");
+		this.unsubscribeStore = this.options.store.onChange((changedPath) => {
+			if (changedPath === this.options.notePath) {
+				void this.renderThread();
+			}
+		});
+		void this.renderThread();
+	}
+
+	onClose(): void {
+		if (this.unsubscribeStore) {
+			this.unsubscribeStore();
+			this.unsubscribeStore = null;
+		}
+		this.unloadRenderComponent();
+		this.contentEl.empty();
+	}
+
+	private unloadRenderComponent(): void {
+		if (this.renderComponent) {
+			this.renderComponent.unload();
+			this.renderComponent = null;
+		}
+	}
+
+	private async renderThread(): Promise<void> {
+		this.unloadRenderComponent();
+		this.renderComponent = new Component();
+		this.renderComponent.load();
+
+		const { contentEl } = this;
+		contentEl.empty();
+
+		const threads = await this.options.store.getThreadsForNote(this.options.notePath);
+		const thread: CommentThread | undefined = threads.find((t) => t.id === this.options.threadId);
+
+		if (!thread) {
+			contentEl.createEl("p", {
+				text: "This comment thread no longer exists.",
+				cls: "vc-empty-state",
+			});
+			return;
+		}
+
+		// Header
+		const header = contentEl.createDiv({ cls: "vc-thread-modal-header" });
+		const titleWrap = header.createDiv({ cls: "vc-thread-modal-title-wrap" });
+		titleWrap.createSpan({
+			text: thread.status === "resolved" ? "Resolved" : "Open",
+			cls: `vc-status-pill vc-status-${thread.status}`,
+		});
+		titleWrap.createSpan({
+			text: thread.id,
+			cls: "vc-thread-id",
+		});
+
+		const headerActions = header.createDiv({ cls: "vc-btn-group" });
+		const toggleStatusBtn = headerActions.createEl("button", {
+			text: thread.status === "resolved" ? "Reopen" : "Resolve",
+			cls: "vc-btn-sm",
+			attr: { type: "button" },
+		});
+		toggleStatusBtn.addEventListener("click", () => {
+			const nextStatus = thread.status === "resolved" ? "open" : "resolved";
+			void this.options.store.setThreadStatus(
+				this.options.notePath,
+				thread.id,
+				nextStatus,
+				this.options.getAuthorName()
+			);
+		});
+
+		const openFileBtn = headerActions.createEl("button", {
+			text: "Raw file",
+			cls: "vc-btn-sm",
+			attr: { type: "button", title: "Open the plain-text .comments.md file" },
+		});
+		openFileBtn.addEventListener("click", async () => {
+			this.close();
+			await this.options.store.openRawCommentFile(this.options.notePath);
+		});
+
+		if (thread.anchor) {
+			contentEl.createEl("blockquote", {
+				text: thread.anchor,
+				cls: "vc-quote-preview",
+			});
+		}
+
+		if (thread.heading) {
+			contentEl.createDiv({
+				text: `Section: ${thread.heading}`,
+				cls: "vc-thread-heading-ref",
+			});
+		}
+
+		// Messages list
+		const messagesEl = contentEl.createDiv({ cls: "vc-messages-list" });
+		for (let i = 0; i < thread.messages.length; i++) {
+			const msg = thread.messages[i];
+			const msgEl = messagesEl.createDiv({ cls: "vc-message" });
+			const msgHeader = msgEl.createDiv({ cls: "vc-message-header" });
+
+			const authorGroup = msgHeader.createDiv({ cls: "vc-author-inline" });
+			authorGroup.createSpan({
+				cls: `vc-avatar vc-avatar-c${authorColorIndex(msg.author)}`,
+				text: authorInitials(msg.author),
+			});
+			authorGroup.createSpan({ text: msg.author, cls: "vc-author-name" });
+
+			const rightMeta = msgHeader.createDiv({ cls: "vc-message-meta" });
+			rightMeta.createSpan({
+				text: msg.timestamp ? formatDisplayTime(msg.timestamp) : "",
+				cls: "vc-timestamp",
+				attr: { title: msg.timestamp || "" },
+			});
+
+			const delMsgBtn = rightMeta.createEl("button", {
+				text: "×",
+				cls: "vc-icon-btn vc-danger-subtle",
+				attr: { type: "button", title: "Delete this message", "aria-label": "Delete message" },
+			});
+			delMsgBtn.addEventListener("click", () => {
+				void this.options.store.deleteMessage(this.options.notePath, thread.id, i);
+			});
+
+			const bodyEl = msgEl.createDiv({ cls: "vc-message-body markdown-rendered" });
+			await MarkdownRenderer.render(
+				this.app,
+				msg.body || "_(empty comment)_",
+				bodyEl,
+				this.options.notePath,
+				this.renderComponent
+			);
+		}
+
+		// Reply composer
+		const composer = contentEl.createDiv({ cls: "vc-reply-box" });
+		const replyInput = composer.createEl("textarea", {
+			cls: "vc-textarea vc-reply-textarea",
+			attr: {
+				rows: "2",
+				placeholder: `Reply as ${this.options.getAuthorName()}...`,
+			},
+		});
+
+		const submitReply = async () => {
+			const text = replyInput.value.trim();
+			if (!text) return;
+			replyBtn.disabled = true;
+			await this.options.store.addReply(
+				this.options.notePath,
+				thread.id,
+				this.options.getAuthorName(),
+				text
+			);
+			replyInput.value = "";
+			replyBtn.disabled = false;
+		};
+
+		replyInput.addEventListener("keydown", (evt) => {
+			if ((evt.metaKey || evt.ctrlKey) && evt.key === "Enter") {
+				evt.preventDefault();
+				void submitReply();
+			}
+		});
+
+		const footer = composer.createDiv({ cls: "vc-modal-actions" });
+		const deleteBtn = footer.createEl("button", {
+			text: this.confirmDeleteThread ? "Confirm delete thread" : "Delete thread",
+			cls: "vc-btn-sm vc-danger-btn",
+			attr: { type: "button" },
+		});
+		deleteBtn.addEventListener("click", async () => {
+			if (!this.confirmDeleteThread) {
+				this.confirmDeleteThread = true;
+				deleteBtn.textContent = "Confirm delete thread";
+				return;
+			}
+			await this.options.store.deleteThread(this.options.notePath, thread.id);
+			this.close();
+		});
+
+		const replyBtn = footer.createEl("button", {
+			text: "Reply",
+			cls: "mod-cta vc-btn-sm",
+			attr: { type: "button" },
+		});
+		replyBtn.addEventListener("click", () => {
+			void submitReply();
+		});
+	}
+}

@@ -1,0 +1,563 @@
+/* Vault Comments — Desktop & Mobile styles using Obsidian theme tokens */
+
+/* Inline anchor highlights in Reading Mode */
+mark.vc-highlight {
+	background-color: hsla(45, 95%, 55%, 0.28);
+	color: inherit;
+	border-bottom: 2px solid hsla(40, 90%, 48%, 0.75);
+	border-radius: 3px;
+	padding: 0 2px;
+	cursor: pointer;
+	transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+mark.vc-highlight:hover,
+mark.vc-highlight:focus-visible {
+	background-color: hsla(45, 95%, 55%, 0.45);
+	outline: none;
+}
+
+mark.vc-highlight-resolved {
+	background-color: hsla(145, 55%, 45%, 0.16);
+	border-bottom: 1px dashed hsla(145, 55%, 45%, 0.55);
+}
+
+mark.vc-highlight-pulse {
+	box-shadow: 0 0 0 3px var(--interactive-accent);
+}
+
+.vc-anchor-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	margin-left: 3px;
+	padding: 0 5px;
+	height: 1.35em;
+	font-size: 0.72em;
+	line-height: 1;
+	vertical-align: middle;
+	border-radius: 999px;
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-secondary);
+	color: var(--text-normal);
+	cursor: pointer;
+}
+
+.vc-anchor-badge:hover {
+	border-color: var(--interactive-accent);
+	background: var(--background-modifier-hover);
+}
+
+.vc-anchor-badge.vc-highlight-resolved {
+	opacity: 0.7;
+}
+
+/* Reading Mode collapsible panel */
+.vc-reading-panel {
+	margin: 0 0 18px 0;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m, 8px);
+	background: var(--background-secondary);
+	overflow: hidden;
+}
+
+.vc-reading-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 8px 12px;
+}
+
+.vc-reading-toggle {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	border: none;
+	background: transparent;
+	box-shadow: none;
+	padding: 2px 4px;
+	color: var(--text-normal);
+	font-weight: 600;
+	font-size: var(--font-ui-small, 13px);
+	cursor: pointer;
+}
+
+.vc-reading-toggle:hover {
+	color: var(--interactive-accent);
+	background: transparent;
+}
+
+.vc-chevron {
+	display: inline-block;
+	width: 12px;
+	text-align: center;
+	color: var(--text-muted);
+}
+
+.vc-reading-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+
+.vc-reading-thread-list {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 0 12px 12px 12px;
+	border-top: 1px solid var(--background-modifier-border);
+	padding-top: 10px;
+}
+
+/* Thread cards (shared by Reading Mode panel and Sidebar) */
+.vc-thread-card {
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m, 8px);
+	padding: 10px 12px;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.vc-thread-card.vc-thread-resolved {
+	opacity: 0.78;
+}
+
+.vc-thread-card.vc-card-focused,
+.vc-thread-card.vc-card-pulse {
+	border-color: var(--interactive-accent);
+	box-shadow: 0 0 0 2px color-mix(in srgb, var(--interactive-accent) 25%, transparent);
+}
+
+.vc-thread-card-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+}
+
+.vc-thread-card-title {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	min-width: 0;
+}
+
+.vc-status-pill {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 7px;
+	border-radius: 999px;
+	font-size: 11px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+}
+
+.vc-status-open {
+	background: color-mix(in srgb, var(--interactive-accent) 18%, transparent);
+	color: var(--text-accent);
+}
+
+.vc-status-resolved {
+	background: hsla(145, 55%, 45%, 0.16);
+	color: var(--color-green, #2ea043);
+}
+
+.vc-thread-id {
+	font-family: var(--font-monospace);
+	font-size: 11px;
+	color: var(--text-faint);
+}
+
+.vc-note-level-label {
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.vc-anchor-chip {
+	border: none;
+	box-shadow: none;
+	background: var(--background-secondary);
+	color: var(--text-muted);
+	font-size: 12px;
+	font-style: italic;
+	padding: 2px 7px;
+	border-radius: 4px;
+	max-width: 100%;
+	text-align: left;
+	white-space: normal;
+	cursor: pointer;
+}
+
+.vc-anchor-chip:hover {
+	color: var(--text-normal);
+	background: var(--background-modifier-hover);
+}
+
+.vc-quote-btn {
+	display: block;
+	width: 100%;
+	padding: 0;
+	border: none;
+	box-shadow: none;
+	background: transparent;
+	text-align: left;
+	cursor: pointer;
+}
+
+.vc-quote-preview {
+	margin: 0;
+	padding: 6px 10px;
+	border-left: 3px solid var(--interactive-accent);
+	background: var(--background-secondary);
+	border-radius: 0 4px 4px 0;
+	color: var(--text-muted);
+	font-size: 12.5px;
+	font-style: italic;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+
+/* Messages */
+.vc-messages-list {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.vc-message {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.vc-message + .vc-message {
+	padding-top: 8px;
+	border-top: 1px solid var(--background-modifier-border);
+}
+
+.vc-message-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.vc-author-inline {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 12.5px;
+}
+
+.vc-author-name {
+	font-weight: 600;
+	color: var(--text-normal);
+}
+
+.vc-message-meta {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.vc-timestamp {
+	font-size: 11.5px;
+	color: var(--text-faint);
+}
+
+.vc-message-body {
+	font-size: 13.5px;
+	line-height: 1.45;
+	color: var(--text-normal);
+	word-break: break-word;
+}
+
+.vc-message-body p:first-child {
+	margin-top: 0;
+}
+
+.vc-message-body p:last-child {
+	margin-bottom: 0;
+}
+
+/* Author avatar badges (8 accessible deterministic tints) */
+.vc-avatar {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 22px;
+	border-radius: 999px;
+	font-size: 10px;
+	font-weight: 700;
+	color: #ffffff;
+	flex-shrink: 0;
+}
+
+.vc-avatar-c0 { background: #3b82f6; }
+.vc-avatar-c1 { background: #10b981; }
+.vc-avatar-c2 { background: #8b5cf6; }
+.vc-avatar-c3 { background: #f59e0b; }
+.vc-avatar-c4 { background: #ec4899; }
+.vc-avatar-c5 { background: #06b6d4; }
+.vc-avatar-c6 { background: #ef4444; }
+.vc-avatar-c7 { background: #6366f1; }
+
+/* Inputs & buttons */
+.vc-textarea {
+	width: 100%;
+	min-height: 64px;
+	resize: vertical;
+	padding: 8px 10px;
+	border-radius: var(--radius-s, 6px);
+	border: 1px solid var(--background-modifier-border);
+	background: var(--background-primary);
+	color: var(--text-normal);
+	font-family: inherit;
+	font-size: 13.5px;
+	line-height: 1.4;
+}
+
+.vc-reply-textarea {
+	min-height: 48px;
+}
+
+.vc-reply-box {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding-top: 6px;
+	border-top: 1px solid var(--background-modifier-border);
+}
+
+.vc-reply-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 6px;
+}
+
+.vc-btn-group {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+.vc-btn-xs {
+	font-size: 11.5px;
+	padding: 3px 8px;
+	height: auto;
+	min-height: 24px;
+}
+
+.vc-btn-sm {
+	font-size: 12.5px;
+	padding: 4px 10px;
+	height: auto;
+}
+
+.vc-link-btn {
+	border: none;
+	box-shadow: none;
+	background: transparent;
+	color: var(--text-accent);
+	font-size: 12px;
+	padding: 0 4px;
+	cursor: pointer;
+	text-decoration: underline;
+}
+
+.vc-icon-btn {
+	border: none;
+	box-shadow: none;
+	background: transparent;
+	padding: 0 5px;
+	font-size: 15px;
+	line-height: 1;
+	cursor: pointer;
+}
+
+.vc-danger-subtle {
+	color: var(--text-faint);
+}
+
+.vc-danger-subtle:hover {
+	color: var(--text-error);
+}
+
+.vc-danger-btn {
+	color: var(--text-error);
+	border-color: var(--text-error);
+}
+
+/* Sidebar layout */
+.vc-sidebar {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 12px;
+}
+
+.vc-sidebar-header {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding-bottom: 8px;
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.vc-sidebar-title-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.vc-sidebar-note-title {
+	font-weight: 600;
+	font-size: 14px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.vc-filter-tabs {
+	display: flex;
+	gap: 4px;
+	flex-wrap: wrap;
+}
+
+.vc-filter-tab {
+	font-size: 11.5px;
+	padding: 3px 8px;
+	height: auto;
+	border-radius: 999px;
+	border: 1px solid var(--background-modifier-border);
+	background: transparent;
+	box-shadow: none;
+	color: var(--text-muted);
+}
+
+.vc-filter-tab.is-active {
+	background: var(--interactive-accent);
+	border-color: var(--interactive-accent);
+	color: var(--text-on-accent);
+}
+
+.vc-sidebar-author {
+	font-size: 11.5px;
+	color: var(--text-faint);
+}
+
+.vc-sidebar-list {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+/* Modals */
+.vc-modal {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.vc-modal-title {
+	margin: 0;
+}
+
+.vc-modal-meta {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 8px;
+	font-size: 12.5px;
+	color: var(--text-muted);
+}
+
+.vc-modal-anchor {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.vc-modal-anchor-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.vc-modal-actions {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-top: 4px;
+}
+
+.vc-hint-text {
+	font-size: 11.5px;
+	color: var(--text-faint);
+}
+
+.vc-thread-modal-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.vc-thread-modal-title-wrap {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.vc-thread-heading-ref {
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.vc-empty-state {
+	font-size: 13px;
+	color: var(--text-muted);
+	padding: 12px 4px;
+}
+
+/* Mobile ergonomics (Obsidian adds .is-mobile on body) */
+.is-mobile .vc-btn-xs,
+.is-mobile .vc-btn-sm,
+.is-mobile .vc-filter-tab {
+	min-height: 34px;
+	padding: 6px 12px;
+	font-size: 13px;
+}
+
+.is-mobile .vc-reading-toggle {
+	min-height: 36px;
+	font-size: 14px;
+}
+
+.is-mobile .vc-anchor-badge {
+	min-height: 24px;
+	padding: 2px 7px;
+	font-size: 12px;
+}
+
+.is-mobile .vc-textarea {
+	font-size: 16px; /* Prevents iOS Safari auto-zoom on focus */
+}

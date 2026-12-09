@@ -1,0 +1,26 @@
+{
+	"name": "vault-comments",
+	"version": "0.1.0",
+	"description": "Plain-text, git-friendly, bot-writable sidecar comments plugin for Obsidian (desktop + mobile).",
+	"main": "main.js",
+	"scripts": {
+		"dev": "node esbuild.config.mjs",
+		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+		"typecheck": "tsc -noEmit -skipLibCheck",
+		"test": "node --experimental-strip-types --test tests/*.test.ts"
+	},
+	"keywords": [
+		"obsidian",
+		"obsidian-plugin",
+		"comments",
+		"markdown",
+		"collaboration"
+	],
+	"license": "MIT",
+	"devDependencies": {
+		"@types/node": "^22.0.0",
+		"esbuild": "^0.24.2",
+		"obsidian": "latest",
+		"typescript": "^5.7.2"
+	}
+}
