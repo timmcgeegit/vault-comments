@@ -4,8 +4,10 @@ import {
 	MarkdownRenderer,
 	MarkdownView,
 	Notice,
+	TFile,
 	type WorkspaceLeaf,
 } from "obsidian";
+import { sortThreadsByDocumentOrder } from "./anchor";
 import { authorColorIndex, authorInitials, formatDisplayTime } from "./format";
 import { normalizeVaultPath } from "./paths";
 import type { CommentStore } from "./store";
@@ -26,8 +28,11 @@ export interface SidebarViewCallbacks {
 export class CommentsSidebarView extends ItemView {
 	private callbacks: SidebarViewCallbacks;
 	private currentNotePath: string | null = null;
+	private lastRenderedNotePath: string | null = null;
 	private filter: FilterMode = "open";
 	private focusedThreadId: string | null = null;
+	private replyingThreadId: string | null = null;
+	private shouldFocusReply = false;
 	private renderComponent: Component | null = null;
 	private unsubscribeStore: (() => void) | null = null;
 	private confirmDeleteId: string | null = null;
@@ -79,6 +84,51 @@ export class CommentsSidebarView extends ItemView {
 		}
 	}
 
+	private async getNoteMarkdown(notePath: string): Promise<string | null> {
+		let openContent: string | null = null;
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (
+				openContent === null &&
+				leaf.view instanceof MarkdownView &&
+				leaf.view.file &&
+				normalizeVaultPath(leaf.view.file.path) === notePath
+			) {
+				openContent = leaf.view.data;
+			}
+		});
+		if (openContent !== null) {
+			return openContent;
+		}
+		const abstractFile = this.app.vault.getAbstractFileByPath(notePath);
+		if (abstractFile instanceof TFile) {
+			try {
+				return await this.app.vault.cachedRead(abstractFile);
+			} catch {
+				return null;
+			}
+		}
+		return null;
+	}
+
+	private applyFocusedCardClass(threadId: string | null, pulse = false): HTMLElement | null {
+		this.contentEl
+			.querySelectorAll<HTMLElement>(".vc-thread-card.vc-card-focused")
+			.forEach((el) => el.classList.remove("vc-card-focused"));
+		if (!threadId) return null;
+		const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(threadId) : threadId;
+		const card = this.contentEl.querySelector<HTMLElement>(
+			`.vc-thread-card[data-vc-thread-id="${escaped}"]`
+		);
+		if (card) {
+			card.classList.add("vc-card-focused");
+			if (pulse) {
+				card.classList.add("vc-card-pulse");
+				window.setTimeout(() => card.classList.remove("vc-card-pulse"), 1400);
+			}
+		}
+		return card;
+	}
+
 	setActiveNote(notePath: string | null): void {
 		if (!notePath) return;
 		const normalized = normalizeVaultPath(notePath);
@@ -88,6 +138,7 @@ export class CommentsSidebarView extends ItemView {
 		if (normalized !== this.currentNotePath) {
 			this.currentNotePath = normalized;
 			this.focusedThreadId = null;
+			this.replyingThreadId = null;
 			this.confirmDeleteId = null;
 			void this.render();
 		}
@@ -119,8 +170,18 @@ export class CommentsSidebarView extends ItemView {
 
 	async focusThread(notePath: string, threadId: string): Promise<void> {
 		const normalized = normalizeVaultPath(notePath);
+		const sameNote = this.currentNotePath === normalized && this.lastRenderedNotePath === normalized;
 		this.currentNotePath = normalized;
 		this.focusedThreadId = threadId;
+
+		// Fast path: if the card is already rendered in the sidebar, highlight & scroll in place without rebuilding DOM
+		if (sameNote) {
+			const existingCard = this.applyFocusedCardClass(threadId, true);
+			if (existingCard) {
+				existingCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+				return;
+			}
+		}
 
 		const threads = await this.callbacks.store.getThreadsForNote(normalized);
 		const target = threads.find((t) => t.id === threadId);
@@ -134,14 +195,9 @@ export class CommentsSidebarView extends ItemView {
 
 		await this.render();
 
-		const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(threadId) : threadId;
-		const card = this.contentEl.querySelector<HTMLElement>(
-			`.vc-thread-card[data-vc-thread-id="${escaped}"]`
-		);
+		const card = this.applyFocusedCardClass(threadId, true);
 		if (card) {
 			card.scrollIntoView({ behavior: "smooth", block: "nearest" });
-			card.classList.add("vc-card-pulse");
-			window.setTimeout(() => card.classList.remove("vc-card-pulse"), 1400);
 		}
 	}
 
@@ -170,10 +226,20 @@ export class CommentsSidebarView extends ItemView {
 		contentEl.addClass("vc-sidebar");
 
 		const notePath = this.currentNotePath;
-		const threads = notePath ? await this.callbacks.store.getThreadsForNote(notePath) : [];
+		const preserveScroll = notePath !== null && notePath === this.lastRenderedNotePath;
+		const prevScrollTop = preserveScroll ? contentEl.scrollTop : 0;
+
+		const [rawThreads, noteMarkdown] = notePath
+			? await Promise.all([
+					this.callbacks.store.getThreadsForNote(notePath),
+					this.getNoteMarkdown(notePath),
+				])
+			: [[], null];
 		if (this.renderSeq !== seq) {
 			return;
 		}
+
+		const threads = sortThreadsByDocumentOrder(rawThreads, noteMarkdown);
 
 		const staging = document.createElement("div");
 		staging.dataset.vcCommentRender = "true";
@@ -241,15 +307,53 @@ export class CommentsSidebarView extends ItemView {
 					});
 				}
 
-				// Author footer / hint
-				const authorBar = header.createDiv({ cls: "vc-sidebar-author" });
-				authorBar.createSpan({ text: `Commenting as ${this.callbacks.getAuthorName()}` });
-
 				const filtered = threads.filter((t) => {
 					if (this.filter === "open") return t.status === "open";
 					if (this.filter === "resolved") return t.status === "resolved";
 					return true;
 				});
+				const anchoredFiltered = filtered.filter((t) => Boolean(t.anchor?.trim()));
+
+				// Author + quick Prev/Next stepper row
+				const metaRow = header.createDiv({ cls: "vc-sidebar-meta-row" });
+				metaRow.createSpan({
+					text: `Commenting as ${this.callbacks.getAuthorName()}`,
+					cls: "vc-sidebar-author",
+				});
+
+				if (anchoredFiltered.length > 0) {
+					const navGroup = metaRow.createDiv({ cls: "vc-nav-group" });
+					const stepSidebar = (direction: 1 | -1) => {
+						const curIdx = this.focusedThreadId
+							? anchoredFiltered.findIndex((t) => t.id === this.focusedThreadId)
+							: -1;
+						const nextIdx =
+							curIdx === -1
+								? direction > 0
+									? 0
+									: anchoredFiltered.length - 1
+								: (curIdx + direction + anchoredFiltered.length) % anchoredFiltered.length;
+						const nextThread = anchoredFiltered[nextIdx];
+						this.focusedThreadId = nextThread.id;
+						const card = this.applyFocusedCardClass(nextThread.id, true);
+						card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+						this.callbacks.onJumpToAnchor(notePath, nextThread);
+					};
+
+					const prevBtn = navGroup.createEl("button", {
+						text: "‹",
+						cls: "vc-btn-xs vc-nav-btn",
+						attr: { type: "button", title: "Previous comment in note", "aria-label": "Previous comment" },
+					});
+					prevBtn.addEventListener("click", () => stepSidebar(-1));
+
+					const nextBtn = navGroup.createEl("button", {
+						text: "›",
+						cls: "vc-btn-xs vc-nav-btn",
+						attr: { type: "button", title: "Next comment in note", "aria-label": "Next comment" },
+					});
+					nextBtn.addEventListener("click", () => stepSidebar(1));
+				}
 
 				const listEl = staging.createDiv({ cls: "vc-sidebar-list" });
 				if (filtered.length === 0) {
@@ -282,6 +386,23 @@ export class CommentsSidebarView extends ItemView {
 			while (staging.firstChild) {
 				contentEl.appendChild(staging.firstChild);
 			}
+			this.lastRenderedNotePath = notePath;
+
+			if (preserveScroll && prevScrollTop > 0) {
+				contentEl.scrollTop = prevScrollTop;
+			}
+
+			if (this.replyingThreadId && this.shouldFocusReply) {
+				this.shouldFocusReply = false;
+				const textarea = contentEl.querySelector<HTMLTextAreaElement>(".vc-reply-textarea");
+				if (textarea) {
+					window.setTimeout(() => {
+						if (textarea.isConnected) {
+							textarea.focus({ preventScroll: true });
+						}
+					}, 10);
+				}
+			}
 		} catch (err) {
 			comp.unload();
 			throw err;
@@ -306,9 +427,31 @@ export class CommentsSidebarView extends ItemView {
 			text: thread.status === "resolved" ? "Resolved" : "Open",
 			cls: `vc-status-pill vc-status-${thread.status}`,
 		});
-		left.createSpan({ text: thread.id, cls: "vc-thread-id" });
+		if (thread.heading) {
+			left.createSpan({
+				text: `§ ${thread.heading}`,
+				cls: "vc-heading-pill",
+				attr: { title: `Section: ${thread.heading}` },
+			});
+		} else {
+			left.createSpan({ text: thread.id, cls: "vc-thread-id" });
+		}
 
 		const actions = header.createDiv({ cls: "vc-btn-group" });
+		if (thread.status === "open") {
+			const replyToggleBtn = actions.createEl("button", {
+				text: "Reply",
+				cls: "vc-btn-xs",
+				attr: { type: "button" },
+			});
+			replyToggleBtn.addEventListener("click", () => {
+				const opening = this.replyingThreadId !== thread.id;
+				this.replyingThreadId = opening ? thread.id : null;
+				this.shouldFocusReply = opening;
+				void this.render();
+			});
+		}
+
 		const statusBtn = actions.createEl("button", {
 			text: thread.status === "resolved" ? "Reopen" : "Resolve",
 			cls: "vc-btn-xs",
@@ -349,6 +492,8 @@ export class CommentsSidebarView extends ItemView {
 				cls: "vc-quote-preview",
 			});
 			quoteBtn.addEventListener("click", () => {
+				this.focusedThreadId = thread.id;
+				this.applyFocusedCardClass(thread.id, false);
 				this.callbacks.onJumpToAnchor(notePath, thread);
 			});
 		}
@@ -383,15 +528,15 @@ export class CommentsSidebarView extends ItemView {
 			);
 		}
 
-		// Inline reply box for open threads
-		if (thread.status === "open") {
+		// Compact on-demand inline reply box (only rendered for the thread being replied to)
+		if (thread.status === "open" && this.replyingThreadId === thread.id) {
 			const draftKey = `${notePath}::${thread.id}`;
 			const replyBox = card.createDiv({ cls: "vc-reply-box" });
 			const input = replyBox.createEl("textarea", {
 				cls: "vc-textarea vc-reply-textarea",
 				attr: {
 					rows: "2",
-					placeholder: "Write a reply...",
+					placeholder: `Reply as ${this.callbacks.getAuthorName()}...`,
 				},
 			});
 			input.value = this.replyDrafts.get(draftKey) ?? "";
@@ -407,6 +552,8 @@ export class CommentsSidebarView extends ItemView {
 				const text = input.value.trim();
 				if (!text) return;
 				replyBtn.disabled = true;
+				const prevReplying = this.replyingThreadId;
+				this.replyingThreadId = null;
 				this.replyDrafts.delete(draftKey);
 				try {
 					await this.callbacks.store.addReply(
@@ -418,6 +565,7 @@ export class CommentsSidebarView extends ItemView {
 				} catch (err) {
 					console.error("[Vault Comments] Failed saving reply:", err);
 					new Notice("Could not save reply. Check console for details.");
+					this.replyingThreadId = prevReplying;
 					this.replyDrafts.set(draftKey, text);
 					replyBtn.disabled = false;
 				}
@@ -430,9 +578,20 @@ export class CommentsSidebarView extends ItemView {
 				}
 			});
 
-			const replyActions = replyBox.createDiv({ cls: "vc-reply-actions" });
+			const replyActions = replyBox.createDiv({ cls: "vc-btn-group vc-reply-actions" });
+			const cancelBtn = replyActions.createEl("button", {
+				text: "Cancel",
+				cls: "vc-btn-xs",
+				attr: { type: "button" },
+			});
+			cancelBtn.addEventListener("click", () => {
+				this.replyingThreadId = null;
+				this.replyDrafts.delete(draftKey);
+				void this.render();
+			});
+
 			const replyBtn = replyActions.createEl("button", {
-				text: "Reply",
+				text: "Send reply",
 				cls: "vc-btn-xs mod-cta",
 				attr: { type: "button" },
 			});

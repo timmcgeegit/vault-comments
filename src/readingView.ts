@@ -6,7 +6,11 @@ import {
 	Notice,
 	type MarkdownPostProcessorContext,
 } from "obsidian";
-import { clearHighlightsInElement, highlightAnchorInElement } from "./anchor";
+import {
+	clearHighlightsInElement,
+	highlightAnchorInElement,
+	sortThreadsByDocumentOrder,
+} from "./anchor";
 import { authorColorIndex, authorInitials, formatDisplayTime } from "./format";
 import { normalizeVaultPath } from "./paths";
 import type { CommentStore } from "./store";
@@ -24,6 +28,7 @@ export interface ReadingViewCallbacks {
 	onOpenThread: (notePath: string, threadId: string) => void;
 	onAddCommentFromReading: (notePath: string, selection?: PreviewSelectionContext) => void;
 	onOpenSidebar: () => void;
+	onJumpToAnchor: (notePath: string, thread: CommentThread) => void;
 }
 
 interface PanelState {
@@ -32,6 +37,8 @@ interface PanelState {
 	showResolved: boolean;
 	userToggledResolved: boolean;
 	replyingThreadId: string | null;
+	shouldFocusReply: boolean;
+	activeNavThreadId: string | null;
 }
 
 function isInsidePluginUiOrEmbed(el: HTMLElement): boolean {
@@ -50,9 +57,14 @@ function computePanelRenderKey(
 	authorName: string
 ): string {
 	const threadSig = threads
-		.map((t) => `${t.id}:${t.status}:${t.anchor ?? ""}:${t.messages.length}:${t.messages.map((m) => `${m.author}|${m.timestamp}|${m.body.length}`).join(",")}`)
+		.map(
+			(t) =>
+				`${t.id}:${t.status}:${t.anchor ?? ""}:${t.messages.length}:${t.messages
+					.map((m) => `${m.author}|${m.timestamp}|${m.body.length}`)
+					.join(",")}`
+		)
 		.join(";");
-	return `${notePath}|exp:${state.expanded ? 1 : 0}|res:${state.showResolved ? 1 : 0}|rep:${state.replyingThreadId ?? ""}|auth:${authorName}|${threadSig}`;
+	return `${notePath}|exp:${state.expanded ? 1 : 0}|res:${state.showResolved ? 1 : 0}|rep:${state.replyingThreadId ?? ""}|nav:${state.activeNavThreadId ?? ""}|auth:${authorName}|${threadSig}`;
 }
 
 /**
@@ -138,10 +150,11 @@ export class ReadingViewController {
 
 	private getPanelState(notePath: string, openCount: number): PanelState {
 		const settings = this.callbacks.getSettings();
+		const defaultExpanded = settings.expandReadingPanelByDefault && openCount > 0;
 		const existing = this.panelStateByNote.get(notePath);
 		if (existing) {
 			if (!existing.userToggledExpanded) {
-				existing.expanded = openCount > 0;
+				existing.expanded = defaultExpanded;
 			}
 			if (!existing.userToggledResolved) {
 				existing.showResolved = settings.showResolvedByDefault;
@@ -149,14 +162,63 @@ export class ReadingViewController {
 			return existing;
 		}
 		const created: PanelState = {
-			expanded: openCount > 0,
+			expanded: defaultExpanded,
 			userToggledExpanded: false,
 			showResolved: settings.showResolvedByDefault,
 			userToggledResolved: false,
 			replyingThreadId: null,
+			shouldFocusReply: false,
+			activeNavThreadId: null,
 		};
 		this.panelStateByNote.set(notePath, created);
 		return created;
+	}
+
+	/**
+	 * Steps to the next (+1) or previous (-1) anchored comment in document order for `view`.
+	 */
+	async stepComment(view: MarkdownView, direction: 1 | -1): Promise<void> {
+		const file = view.file;
+		if (!file) return;
+		const notePath = normalizeVaultPath(file.path);
+		const threads = await this.store.getThreadsForNote(notePath);
+		const openCount = threads.filter((t) => t.status === "open").length;
+		const state = this.getPanelState(notePath, openCount);
+
+		const visible = sortThreadsByDocumentOrder(
+			threads.filter((t) => t.anchor?.trim() && (t.status === "open" || state.showResolved)),
+			view.data
+		);
+		if (visible.length === 0) {
+			new Notice("No anchored comments to navigate in this note.");
+			return;
+		}
+
+		const currentIdx = state.activeNavThreadId
+			? visible.findIndex((t) => t.id === state.activeNavThreadId)
+			: -1;
+		let nextIdx: number;
+		if (currentIdx === -1) {
+			nextIdx = direction > 0 ? 0 : visible.length - 1;
+		} else {
+			nextIdx = (currentIdx + direction + visible.length) % visible.length;
+		}
+
+		const target = visible[nextIdx];
+		state.activeNavThreadId = target.id;
+		this.callbacks.onJumpToAnchor(notePath, target);
+		if (this.isInPreviewMode(view)) {
+			void this.refreshViewsForNote(notePath, false, false);
+		}
+	}
+
+	setActiveNavThread(notePath: string, threadId: string): void {
+		const normalized = normalizeVaultPath(notePath);
+		const existing = this.panelStateByNote.get(normalized);
+		if (existing && existing.activeNavThreadId !== threadId) {
+			existing.activeNavThreadId = threadId;
+			void this.refreshViewsForNote(normalized, false, false);
+		}
 	}
 
 	/**
@@ -308,16 +370,21 @@ export class ReadingViewController {
 		const openThreads = threads.filter((t) => t.status === "open");
 		const resolvedThreads = threads.filter((t) => t.status === "resolved");
 		const state = this.getPanelState(notePath, openThreads.length);
+		const orderedThreads = sortThreadsByDocumentOrder(threads, view.data);
+
+		const previewEl = view.containerEl.querySelector<HTMLElement>(".markdown-preview-view");
+		const scrollBeforeHighlights = previewEl?.scrollTop ?? 0;
 
 		if (reapplyHighlights) {
 			clearHighlightsInElement(sizer);
 		}
-		if (settings.highlightAnchors && threads.length > 0) {
-			const toHighlight = threads.filter(
+		if (settings.highlightAnchors && orderedThreads.length > 0) {
+			const toHighlight = orderedThreads.filter(
 				(t) => t.anchor && (t.status === "open" || state.showResolved)
 			);
 			for (const thread of toHighlight) {
 				highlightAnchorInElement(sizer, thread, (threadId) => {
+					state.activeNavThreadId = threadId;
 					this.callbacks.onOpenThread(notePath, threadId);
 				});
 			}
@@ -325,7 +392,12 @@ export class ReadingViewController {
 			clearHighlightsInElement(sizer);
 		}
 
-		if (threads.length === 0 && !settings.alwaysShowReadingBar) {
+		// Keep viewport stationary after highlight DOM mutations
+		if (previewEl && reapplyHighlights && Math.abs(previewEl.scrollTop - scrollBeforeHighlights) > 1) {
+			previewEl.scrollTop = scrollBeforeHighlights;
+		}
+
+		if (orderedThreads.length === 0 && !settings.alwaysShowReadingBar) {
 			this.removePanelFromSizer(sizer);
 			return;
 		}
@@ -334,7 +406,7 @@ export class ReadingViewController {
 			view,
 			sizer,
 			notePath,
-			threads,
+			orderedThreads,
 			openThreads.length,
 			resolvedThreads.length,
 			state,
@@ -393,13 +465,26 @@ export class ReadingViewController {
 			return;
 		}
 
-		// Preserve any in-progress reply textarea text before rebuilding
+		// Preserve any in-progress reply textarea text and panel scroll position before rebuilding
+		let prevListScrollTop = 0;
 		if (panel) {
 			const activeTextarea = panel.querySelector<HTMLTextAreaElement>(".vc-reply-textarea");
 			if (activeTextarea && state.replyingThreadId) {
 				this.replyDrafts.set(`${notePath}::${state.replyingThreadId}`, activeTextarea.value);
 			}
+			const existingList = panel.querySelector<HTMLElement>(".vc-reading-thread-list");
+			if (existingList) {
+				prevListScrollTop = existingList.scrollTop;
+			}
 		}
+
+		const visibleThreads = threads.filter(
+			(t) => t.status === "open" || state.showResolved
+		);
+		const anchoredVisible = visibleThreads.filter((t) => Boolean(t.anchor?.trim()));
+		const activeNavIndex = state.activeNavThreadId
+			? anchoredVisible.findIndex((t) => t.id === state.activeNavThreadId)
+			: -1;
 
 		// Build new content offscreen first so overlapping async renders never produce partial or duplicate DOM
 		const staging = document.createElement("div");
@@ -438,9 +523,39 @@ export class ReadingViewController {
 
 			const barActions = bar.createDiv({ cls: "vc-reading-actions" });
 
+			if (anchoredVisible.length > 0) {
+				const navGroup = barActions.createDiv({ cls: "vc-nav-group" });
+				const prevBtn = navGroup.createEl("button", {
+					text: "‹",
+					cls: "vc-btn-xs vc-nav-btn",
+					attr: { type: "button", title: "Previous comment in note", "aria-label": "Previous comment" },
+				});
+				prevBtn.addEventListener("click", () => {
+					void this.stepComment(view, -1);
+				});
+
+				navGroup.createSpan({
+					text:
+						activeNavIndex >= 0
+							? `${activeNavIndex + 1}/${anchoredVisible.length}`
+							: `0/${anchoredVisible.length}`,
+					cls: "vc-nav-counter",
+					attr: { title: "Anchored comment position in note" },
+				});
+
+				const nextBtn = navGroup.createEl("button", {
+					text: "›",
+					cls: "vc-btn-xs vc-nav-btn",
+					attr: { type: "button", title: "Next comment in note", "aria-label": "Next comment" },
+				});
+				nextBtn.addEventListener("click", () => {
+					void this.stepComment(view, 1);
+				});
+			}
+
 			if (resolvedCount > 0) {
 				const resToggle = barActions.createEl("button", {
-					text: state.showResolved ? "Hide resolved" : `Show resolved (${resolvedCount})`,
+					text: state.showResolved ? "Hide resolved" : `Resolved (${resolvedCount})`,
 					cls: "vc-btn-xs",
 					attr: { type: "button" },
 				});
@@ -450,6 +565,15 @@ export class ReadingViewController {
 					void this.refreshViewsForNote(notePath, true, true);
 				});
 			}
+
+			const sidebarBtn = barActions.createEl("button", {
+				text: "Sidebar",
+				cls: "vc-btn-xs",
+				attr: { type: "button", title: "Open Comments Sidebar alongside this note" },
+			});
+			sidebarBtn.addEventListener("click", () => {
+				this.callbacks.onOpenSidebar();
+			});
 
 			const addBtn = barActions.createEl("button", {
 				text: "+ Comment",
@@ -488,10 +612,6 @@ export class ReadingViewController {
 			}
 
 			if (state.expanded) {
-				const visibleThreads = threads.filter(
-					(t) => t.status === "open" || state.showResolved
-				);
-
 				const listEl = staging.createDiv({ cls: "vc-reading-thread-list" });
 				if (visibleThreads.length === 0) {
 					listEl.createDiv({
@@ -503,7 +623,7 @@ export class ReadingViewController {
 					});
 				} else {
 					for (const thread of visibleThreads) {
-						await this.renderThreadCard(listEl, sizer, notePath, thread, state, comp);
+						await this.renderThreadCard(listEl, notePath, thread, state, comp);
 						if (this.viewRenderSeq.get(view) !== seq) {
 							comp.unload();
 							return;
@@ -523,12 +643,21 @@ export class ReadingViewController {
 				return;
 			}
 
+			const previewEl = view.containerEl.querySelector<HTMLElement>(".markdown-preview-view");
+			const prevScrollTop = previewEl?.scrollTop ?? 0;
+
 			panel = sizer.querySelector<HTMLElement>(":scope > .vc-reading-panel");
+			const prevPanelHeight = panel ? panel.offsetHeight : 0;
+			const panelAboveViewport =
+				panel && previewEl ? panel.offsetTop + prevPanelHeight <= prevScrollTop + 40 : prevScrollTop > 40;
+
 			if (!panel) {
 				panel = document.createElement("section");
-				panel.className = "vc-reading-panel";
 				panel.setAttribute("aria-label", "Note comments");
 			}
+			panel.className = `vc-reading-panel ${
+				state.expanded ? "vc-reading-panel-expanded" : "vc-reading-panel-collapsed"
+			}`;
 			this.positionPanelInSizer(sizer, panel);
 
 			const prevComp = this.renderComponents.get(panel);
@@ -544,12 +673,27 @@ export class ReadingViewController {
 			panel.dataset.vcNotePath = notePath;
 			panel.dataset.vcRenderKey = renderKey;
 
-			if (state.replyingThreadId) {
+			// Restore internal list scroll position when expanded
+			const newList = panel.querySelector<HTMLElement>(".vc-reading-thread-list");
+			if (newList && prevListScrollTop > 0) {
+				newList.scrollTop = prevListScrollTop;
+			}
+
+			// Compensate note scroll position if panel height changed above the user's current reading position
+			if (previewEl && prevScrollTop > 0 && panelAboveViewport) {
+				const heightDelta = panel.offsetHeight - prevPanelHeight;
+				if (heightDelta !== 0) {
+					previewEl.scrollTop = Math.max(0, prevScrollTop + heightDelta);
+				}
+			}
+
+			if (state.replyingThreadId && state.shouldFocusReply) {
+				state.shouldFocusReply = false;
 				const textarea = panel.querySelector<HTMLTextAreaElement>(".vc-reply-textarea");
 				if (textarea) {
 					window.setTimeout(() => {
 						if (textarea.isConnected) {
-							textarea.focus();
+							textarea.focus({ preventScroll: true });
 						}
 					}, 10);
 				}
@@ -562,14 +706,15 @@ export class ReadingViewController {
 
 	private async renderThreadCard(
 		container: HTMLElement,
-		sizer: HTMLElement,
 		notePath: string,
 		thread: CommentThread,
 		state: PanelState,
 		comp: Component
 	): Promise<void> {
 		const card = container.createDiv({
-			cls: `vc-thread-card vc-thread-${thread.status}`,
+			cls: `vc-thread-card vc-thread-${thread.status} ${
+				state.activeNavThreadId === thread.id ? "vc-card-focused" : ""
+			}`,
 		});
 		card.dataset.vcThreadId = thread.id;
 
@@ -588,12 +733,19 @@ export class ReadingViewController {
 				attr: { type: "button", title: "Jump to highlighted text in note" },
 			});
 			anchorBtn.addEventListener("click", () => {
-				if (!this.scrollToHighlight(sizer, thread.id)) {
-					new Notice("Highlighted text is not currently visible in the note.");
-				}
+				state.activeNavThreadId = thread.id;
+				this.callbacks.onJumpToAnchor(notePath, thread);
 			});
 		} else {
 			left.createSpan({ text: "Note comment", cls: "vc-note-level-label" });
+		}
+
+		if (thread.heading) {
+			left.createSpan({
+				text: `§ ${thread.heading}`,
+				cls: "vc-heading-pill",
+				attr: { title: `Section: ${thread.heading}` },
+			});
 		}
 
 		const actions = topRow.createDiv({ cls: "vc-btn-group" });
@@ -603,7 +755,9 @@ export class ReadingViewController {
 			attr: { type: "button" },
 		});
 		replyToggle.addEventListener("click", () => {
-			state.replyingThreadId = state.replyingThreadId === thread.id ? null : thread.id;
+			const opening = state.replyingThreadId !== thread.id;
+			state.replyingThreadId = opening ? thread.id : null;
+			state.shouldFocusReply = opening;
 			void this.refreshViewsForNote(notePath, false, true);
 		});
 

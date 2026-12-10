@@ -29,8 +29,9 @@ export function stripMarkdownForAnchor(text: string): string {
 	// Embedded wikilinks: ![[Target|Alias]] or ![[Target]]
 	out = out.replace(/!\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2");
 	out = out.replace(/!\[\[([^\]]+)\]\]/g, "$1");
-	// Wikilinks: [[Target|Alias]] -> Alias, [[Target]] -> Target
+	// Wikilinks: [[Target|Alias]] -> Alias, [[#Heading]] -> Heading, [[Target]] -> Target
 	out = out.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2");
+	out = out.replace(/\[\[#([^\]]+)\]\]/g, "$1");
 	out = out.replace(/\[\[([^\]]+)\]\]/g, "$1");
 	// Inline code: `code` -> code
 	out = out.replace(/`+([^`]+)`+/g, "$1");
@@ -45,6 +46,16 @@ export function stripMarkdownForAnchor(text: string): string {
 	out = out.replace(/(^|[^\w])_([^_\n]+?)_(?=$|[^\w])/g, "$1$2");
 	// Leading heading / blockquote / list markers at line starts
 	out = out.replace(/^(?:\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+))/gm, "");
+	// Markdown table row pipes (lines starting or ending with |, or separated by ` | `)
+	out = out
+		.split("\n")
+		.map((line) => {
+			if (/^\s*\|/.test(line) || /\|\s*$/.test(line) || /\s\|\s/.test(line)) {
+				return line.replace(/^\s*\|/, "").replace(/\|\s*$/, "").replace(/\s*\|\s*/g, " ");
+			}
+			return line;
+		})
+		.join("\n");
 	return out.trim();
 }
 
@@ -239,7 +250,145 @@ export function findAnchorMatch(
 	return best;
 }
 
+/**
+ * Finds an anchor inside raw Markdown source text, falling back to stripped-line matching
+ * when the anchor was captured from rendered Reading Mode text (e.g. without `**bold**` or `|` pipes).
+ */
+export function findAnchorInMarkdownSource(
+	markdown: string,
+	anchor: string,
+	contextBefore?: string,
+	contextAfter?: string
+): MatchRange | null {
+	const direct = findAnchorMatch(markdown, anchor, contextBefore, contextAfter);
+	if (direct) {
+		return direct;
+	}
+
+	const normAnchor = normalizeWhitespaceWithMap(stripMarkdownForAnchor(anchor) || anchor).normalized;
+	if (!normAnchor || !markdown) {
+		return null;
+	}
+
+	// Build a stripped representation per line with line start/end offsets in original markdown
+	const lines = markdown.split("\n");
+	const lineOffsets: Array<{ rawStart: number; rawEnd: number; strippedStart: number; strippedEnd: number }> = [];
+	const strippedParts: string[] = [];
+	let rawCursor = 0;
+	let strippedCursor = 0;
+
+	for (let i = 0; i < lines.length; i++) {
+		const rawLine = lines[i];
+		const rawStart = rawCursor;
+		const rawEnd = rawStart + rawLine.length;
+		const stripped = stripMarkdownForAnchor(rawLine);
+		if (i > 0) {
+			strippedParts.push("\n");
+			strippedCursor += 1;
+		}
+		const strippedStart = strippedCursor;
+		strippedParts.push(stripped);
+		strippedCursor += stripped.length;
+		lineOffsets.push({
+			rawStart,
+			rawEnd,
+			strippedStart,
+			strippedEnd: strippedCursor,
+		});
+		rawCursor = rawEnd + 1;
+	}
+
+	const strippedDoc = strippedParts.join("");
+	const strippedMatch = findAnchorMatch(strippedDoc, normAnchor, contextBefore, contextAfter);
+	if (!strippedMatch) {
+		return null;
+	}
+
+	// Map stripped range back to the covering raw line(s)
+	let startLine = lineOffsets[0];
+	let endLine = lineOffsets[lineOffsets.length - 1];
+	for (const entry of lineOffsets) {
+		if (entry.strippedEnd >= strippedMatch.start && entry.strippedStart <= strippedMatch.start) {
+			startLine = entry;
+		}
+		if (entry.strippedEnd >= strippedMatch.end && entry.strippedStart <= strippedMatch.end) {
+			endLine = entry;
+			break;
+		}
+	}
+
+	return {
+		start: startLine.rawStart,
+		end: Math.max(startLine.rawStart, endLine.rawEnd),
+	};
+}
+
+/**
+ * Returns the 0-based line number for a character offset in a Markdown string.
+ */
+export function offsetToLineNumber(text: string, offset: number): number {
+	let line = 0;
+	const limit = Math.min(offset, text.length);
+	for (let i = 0; i < limit; i++) {
+		if (text.charCodeAt(i) === 10) {
+			line += 1;
+		}
+	}
+	return line;
+}
+
+/**
+ * Returns a copy of `threads` ordered for natural top-to-bottom reading navigation:
+ * 1. Note-level threads (no anchor) first, in original order.
+ * 2. Anchored threads sorted by their position in `markdown` source.
+ * 3. Unmatched/orphaned anchors last, in original order.
+ */
+export function sortThreadsByDocumentOrder(
+	threads: CommentThread[],
+	markdown: string | null | undefined
+): CommentThread[] {
+	if (!markdown || threads.length <= 1) {
+		return [...threads];
+	}
+
+	const scored = threads.map((thread, index) => {
+		if (!thread.anchor?.trim()) {
+			return { thread, index, rank: -1 };
+		}
+		const match = findAnchorInMarkdownSource(
+			markdown,
+			thread.anchor,
+			thread.contextBefore,
+			thread.contextAfter
+		);
+		return {
+			thread,
+			index,
+			rank: match ? match.start : Number.MAX_SAFE_INTEGER,
+		};
+	});
+
+	scored.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.index - b.index));
+	return scored.map((entry) => entry.thread);
+}
+
 const SKIP_TAGS = new Set(["PRE", "SCRIPT", "STYLE", "TEXTAREA", "INPUT", "BUTTON", "SVG", "MATH"]);
+
+/**
+ * Structural HTML containers that must NEVER receive inline `<mark>` or `<button>` direct children.
+ * For example, wrapping whitespace text nodes directly inside `<tr>` creates an anonymous table cell (an extra column).
+ */
+export const STRUCTURAL_PARENT_TAGS = new Set([
+	"TABLE",
+	"THEAD",
+	"TBODY",
+	"TFOOT",
+	"TR",
+	"COLGROUP",
+	"UL",
+	"OL",
+	"DL",
+]);
 
 const BLOCK_TAGS = new Set([
 	"ADDRESS",
@@ -382,8 +531,14 @@ export function highlightAnchorInElement(
 	while (currentNode) {
 		const textNode = currentNode as Text;
 		const val = textNode.nodeValue ?? "";
-		if (val.length > 0 && !shouldSkipElement(textNode.parentElement)) {
-			const block = getNearestBlockAncestor(textNode.parentElement, rootEl);
+		const parentEl = textNode.parentElement;
+		if (
+			val.length > 0 &&
+			parentEl &&
+			!STRUCTURAL_PARENT_TAGS.has(parentEl.tagName) &&
+			!shouldSkipElement(parentEl)
+		) {
+			const block = getNearestBlockAncestor(parentEl, rootEl);
 			if (lastBlock !== null && block !== lastBlock) {
 				parts.push("\n");
 				offset += 1;
@@ -453,6 +608,7 @@ export function highlightAnchorInElement(
 
 		const parent = targetNode.parentNode;
 		if (!parent) continue;
+		if (parent instanceof Element && STRUCTURAL_PARENT_TAGS.has(parent.tagName)) continue;
 		parent.insertBefore(mark, targetNode);
 		mark.appendChild(targetNode);
 
@@ -479,9 +635,19 @@ export function highlightAnchorInElement(
 	}
 
 	if (lastMark) {
-		// Never nest an interactive <button> inside an <a> link; place the badge after the link instead
-		const anchorTarget: Element = lastMark.closest("a") ?? lastMark;
-		if (anchorTarget.parentNode) {
+		// Never nest an interactive <button> inside an <a> link; place the badge after the link instead.
+		// Also never insert directly into structural table/list containers like <tr> or <ul>.
+		const linkAncestor = lastMark.closest("a");
+		const anchorTarget: Element =
+			linkAncestor &&
+			!(linkAncestor.parentElement && STRUCTURAL_PARENT_TAGS.has(linkAncestor.parentElement.tagName))
+				? linkAncestor
+				: lastMark;
+		const badgeParent = anchorTarget.parentNode;
+		if (
+			badgeParent &&
+			!(badgeParent instanceof Element && STRUCTURAL_PARENT_TAGS.has(badgeParent.tagName))
+		) {
 			const badge = document.createElement("button");
 			badge.type = "button";
 			badge.className = `vc-anchor-badge ${statusClass}`;
@@ -494,7 +660,7 @@ export function highlightAnchorInElement(
 				evt.stopPropagation();
 				onClick(thread.id);
 			});
-			anchorTarget.parentNode.insertBefore(badge, anchorTarget.nextSibling);
+			badgeParent.insertBefore(badge, anchorTarget.nextSibling);
 		}
 	}
 

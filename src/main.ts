@@ -7,7 +7,7 @@ import {
 	TFile,
 	type WorkspaceLeaf,
 } from "obsidian";
-import { findAnchorMatch } from "./anchor";
+import { findAnchorInMarkdownSource, offsetToLineNumber } from "./anchor";
 import { NewCommentModal, ThreadDetailModal } from "./modals";
 import { normalizeVaultPath } from "./paths";
 import {
@@ -52,6 +52,7 @@ export default class VaultCommentsPlugin extends Plugin {
 			onOpenSidebar: () => {
 				void this.activateSidebarView();
 			},
+			onJumpToAnchor: (notePath, thread) => this.jumpToAnchor(notePath, thread),
 		});
 
 		// Register Reading Mode post-processor (handles inline anchor highlights across scrolled sections)
@@ -114,6 +115,32 @@ export default class VaultCommentsPlugin extends Plugin {
 			name: "Open comments panel",
 			callback: () => {
 				void this.activateSidebarView();
+			},
+		});
+
+		this.addCommand({
+			id: "jump-next-comment",
+			name: "Jump to next comment",
+			checkCallback: (checking) => {
+				const active = this.getActiveMarkdownContext();
+				if (!active) return false;
+				if (!checking) {
+					void this.readingView.stepComment(active.view, 1);
+				}
+				return true;
+			},
+		});
+
+		this.addCommand({
+			id: "jump-prev-comment",
+			name: "Jump to previous comment",
+			checkCallback: (checking) => {
+				const active = this.getActiveMarkdownContext();
+				if (!active) return false;
+				if (!checking) {
+					void this.readingView.stepComment(active.view, -1);
+				}
+				return true;
 			},
 		});
 
@@ -463,7 +490,6 @@ export default class VaultCommentsPlugin extends Plugin {
 		});
 
 		if (visibleSidebar && visibleSidebar.view instanceof CommentsSidebarView) {
-			void this.app.workspace.revealLeaf(visibleSidebar);
 			void visibleSidebar.view.focusThread(normalized, threadId);
 			return;
 		}
@@ -488,8 +514,9 @@ export default class VaultCommentsPlugin extends Plugin {
 		if (!targetView) return;
 		const view: MarkdownView = targetView;
 		const mode = typeof view.getMode === "function" ? view.getMode() : "source";
+		this.readingView.setActiveNavThread(normalized, thread.id);
 
-		// In Reading Mode, jump to the inline highlight
+		// In Reading Mode, jump directly to mounted highlight or scroll Obsidian's virtualized preview to the line first
 		if (mode === "preview") {
 			const sizer = view.containerEl.querySelector<HTMLElement>(
 				".markdown-preview-view .markdown-preview-sizer"
@@ -497,12 +524,43 @@ export default class VaultCommentsPlugin extends Plugin {
 			if (sizer && this.readingView.scrollToHighlight(sizer, thread.id)) {
 				return;
 			}
+
+			if (thread.anchor && view.data && typeof view.previewMode?.applyScroll === "function") {
+				const match = findAnchorInMarkdownSource(
+					view.data,
+					thread.anchor,
+					thread.contextBefore,
+					thread.contextAfter
+				);
+				if (match) {
+					const line = offsetToLineNumber(view.data, match.start);
+					view.previewMode.applyScroll(Math.max(0, line - 3));
+					// Once Obsidian mounts & highlights the scrolled-in section, center and pulse it
+					const tryHighlight = (retriesLeft: number) => {
+						const liveSizer = view.containerEl.querySelector<HTMLElement>(
+							".markdown-preview-view .markdown-preview-sizer"
+						);
+						if (!liveSizer) return;
+						if (this.readingView.scrollToHighlight(liveSizer, thread.id)) {
+							return;
+						}
+						if (retriesLeft > 0) {
+							window.setTimeout(() => tryHighlight(retriesLeft - 1), 160);
+						}
+					};
+					window.setTimeout(() => tryHighlight(2), 140);
+					return;
+				}
+			}
+
+			new Notice("Could not locate that quoted text in the note.");
+			return;
 		}
 
-		// In Edit / Live Preview mode (or fallback), locate the anchor using context-aware matching
+		// In Edit / Live Preview mode, locate the anchor using Markdown-aware + context-aware matching
 		if (thread.anchor && view.editor) {
 			const content = view.editor.getValue();
-			const match = findAnchorMatch(
+			const match = findAnchorInMarkdownSource(
 				content,
 				thread.anchor,
 				thread.contextBefore,
@@ -513,6 +571,8 @@ export default class VaultCommentsPlugin extends Plugin {
 				const to = view.editor.offsetToPos(match.end);
 				view.editor.setSelection(from, to);
 				view.editor.scrollIntoView({ from, to }, true);
+			} else {
+				new Notice("Could not locate that quoted text in the note.");
 			}
 		}
 	}

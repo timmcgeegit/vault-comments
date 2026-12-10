@@ -201,5 +201,19 @@ export class VaultCommentsSettingTab extends PluginSettingTab {
 						await this.plugin.saveSettings();
 					})
 			);
+
+		new Setting(containerEl)
+			.setName("Expand Reading Mode panel by default")
+			.setDesc(
+				"Keep the Reading Mode panel expanded when opening notes with comments. Leaving this off keeps a compact sticky navigation bar so adding comments never shifts your reading position."
+			)
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.expandReadingPanelByDefault)
+					.onChange(async (value) => {
+						this.plugin.settings.expandReadingPanelByDefault = value;
+						await this.plugin.saveSettings();
+					})
+			);
 	}
 }

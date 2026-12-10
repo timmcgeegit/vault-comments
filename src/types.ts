@@ -47,6 +47,7 @@ export interface VaultCommentsSettings {
 	highlightAnchors: boolean;
 	showResolvedByDefault: boolean;
 	alwaysShowReadingBar: boolean;
+	expandReadingPanelByDefault: boolean;
 	syncOnRename: boolean;
 }
 
@@ -61,5 +62,6 @@ export const DEFAULT_SETTINGS: VaultCommentsSettings = {
 	highlightAnchors: true,
 	showResolvedByDefault: false,
 	alwaysShowReadingBar: false,
+	expandReadingPanelByDefault: false,
 	syncOnRename: true,
 };

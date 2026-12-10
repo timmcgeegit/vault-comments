@@ -1,6 +1,6 @@
 {
 	"name": "vault-comments",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"description": "Plain-text, git-friendly, bot-writable sidecar comments plugin for Obsidian (desktop + mobile).",
 	"main": "main.js",
 	"scripts": {

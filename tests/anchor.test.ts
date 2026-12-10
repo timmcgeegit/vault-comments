@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { findAnchorMatch, stripMarkdownForAnchor } from "../src/anchor.ts";
+import {
+	STRUCTURAL_PARENT_TAGS,
+	findAnchorInMarkdownSource,
+	findAnchorMatch,
+	offsetToLineNumber,
+	sortThreadsByDocumentOrder,
+	stripMarkdownForAnchor,
+} from "../src/anchor.ts";
+import type { CommentThread } from "../src/types.ts";
 
 test("finds exact single anchor match", () => {
 	const text = "Vault Comments stores plain markdown sidecars so bots can collaborate.";
@@ -64,4 +72,60 @@ test("requireContextMatch prevents false-positive per-section matches on wrong s
 test("returns null when anchor is not present", () => {
 	assert.equal(findAnchorMatch("Hello world", "missing text"), null);
 	assert.equal(findAnchorMatch("Hello world", "   "), null);
+});
+
+test("findAnchorInMarkdownSource locates rendered Reading Mode quotes inside formatted Markdown and tables", () => {
+	const md = [
+		"# Title",
+		"",
+		"Intro with **bold phrase** and [[Design Doc|the spec]].",
+		"",
+		"| Service | Owner | Status |",
+		"| --- | --- | --- |",
+		"| Relay | Tim | Active |",
+	].join("\n");
+
+	const formattedMatch = findAnchorInMarkdownSource(md, "bold phrase and the spec");
+	assert.ok(formattedMatch);
+	assert.equal(offsetToLineNumber(md, formattedMatch.start), 2);
+
+	const tableMatch = findAnchorInMarkdownSource(md, "Relay Tim");
+	assert.ok(tableMatch);
+	assert.equal(offsetToLineNumber(md, tableMatch.start), 6);
+});
+
+test("sortThreadsByDocumentOrder orders note-level first, then anchored top-to-bottom, then unmatched", () => {
+	const md = "First paragraph.\n\nSecond paragraph.\n\nThird paragraph.";
+	const makeThread = (id: string, anchor?: string): CommentThread => ({
+		id,
+		status: "open",
+		anchor,
+		extraMeta: {},
+		messages: [{ author: "Tim", timestamp: "2026-12-10T00:00:00Z", body: "x" }],
+	});
+
+	const ordered = sortThreadsByDocumentOrder(
+		[
+			makeThread("t-third", "Third paragraph."),
+			makeThread("t-orphan", "Does not exist"),
+			makeThread("t-note"),
+			makeThread("t-first", "First paragraph."),
+			makeThread("t-second", "Second paragraph."),
+		],
+		md
+	);
+
+	assert.deepEqual(
+		ordered.map((t) => t.id),
+		["t-note", "t-first", "t-second", "t-third", "t-orphan"]
+	);
+});
+
+test("STRUCTURAL_PARENT_TAGS protects table rows and lists from inline DOM injection", () => {
+	for (const tag of ["TABLE", "THEAD", "TBODY", "TFOOT", "TR", "COLGROUP", "UL", "OL", "DL"]) {
+		assert.equal(STRUCTURAL_PARENT_TAGS.has(tag), true);
+	}
+	assert.equal(STRUCTURAL_PARENT_TAGS.has("TD"), false);
+	assert.equal(STRUCTURAL_PARENT_TAGS.has("TH"), false);
+	assert.equal(STRUCTURAL_PARENT_TAGS.has("LI"), false);
 });
