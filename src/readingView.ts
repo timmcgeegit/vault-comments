@@ -3,6 +3,7 @@ import {
 	Component,
 	MarkdownRenderer,
 	MarkdownView,
+	Notice,
 	type MarkdownPostProcessorContext,
 } from "obsidian";
 import { clearHighlightsInElement, highlightAnchorInElement } from "./anchor";
@@ -11,18 +12,106 @@ import { normalizeVaultPath } from "./paths";
 import type { CommentStore } from "./store";
 import type { CommentThread, VaultCommentsSettings } from "./types";
 
+export interface PreviewSelectionContext {
+	anchor: string;
+	contextBefore?: string;
+	contextAfter?: string;
+}
+
 export interface ReadingViewCallbacks {
 	getSettings: () => VaultCommentsSettings;
 	getAuthorName: () => string;
 	onOpenThread: (notePath: string, threadId: string) => void;
-	onAddCommentFromReading: (notePath: string, selectedText?: string) => void;
+	onAddCommentFromReading: (notePath: string, selection?: PreviewSelectionContext) => void;
 	onOpenSidebar: () => void;
 }
 
 interface PanelState {
 	expanded: boolean;
+	userToggledExpanded: boolean;
 	showResolved: boolean;
+	userToggledResolved: boolean;
 	replyingThreadId: string | null;
+}
+
+function isInsidePluginUiOrEmbed(el: HTMLElement): boolean {
+	return Boolean(
+		el.hasAttribute("data-vc-comment-render") ||
+			el.closest(
+				".vc-reading-panel, .vc-sidebar, .vc-modal, [data-vc-comment-render], .markdown-embed, .embedded-backlinks"
+			)
+	);
+}
+
+function computePanelRenderKey(
+	notePath: string,
+	threads: CommentThread[],
+	state: PanelState,
+	authorName: string
+): string {
+	const threadSig = threads
+		.map((t) => `${t.id}:${t.status}:${t.anchor ?? ""}:${t.messages.length}:${t.messages.map((m) => `${m.author}|${m.timestamp}|${m.body.length}`).join(",")}`)
+		.join(";");
+	return `${notePath}|exp:${state.expanded ? 1 : 0}|res:${state.showResolved ? 1 : 0}|rep:${state.replyingThreadId ?? ""}|auth:${authorName}|${threadSig}`;
+}
+
+/**
+ * Extracts selected text and surrounding context only if the DOM selection lies inside
+ * the given note's preview content (and not inside the comments panel or another pane).
+ */
+export function extractPreviewSelectionContext(view: MarkdownView): PreviewSelectionContext | null {
+	const sel = window.getSelection();
+	if (!sel || sel.rangeCount === 0) return null;
+	const rawText = sel.toString().trim();
+	if (!rawText) return null;
+
+	const previewEl = view.containerEl.querySelector<HTMLElement>(".markdown-preview-view");
+	if (!previewEl) return null;
+
+	const anchorNode = sel.anchorNode;
+	const focusNode = sel.focusNode;
+	if (!anchorNode || !previewEl.contains(anchorNode)) return null;
+	if (focusNode && !previewEl.contains(focusNode)) return null;
+
+	const anchorEl =
+		anchorNode.nodeType === Node.ELEMENT_NODE
+			? (anchorNode as Element)
+			: anchorNode.parentElement;
+	if (anchorEl?.closest(".vc-reading-panel")) return null;
+
+	const anchor = rawText.replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim();
+	if (!anchor) return null;
+
+	let contextBefore: string | undefined;
+	let contextAfter: string | undefined;
+	try {
+		const range = sel.getRangeAt(0);
+		const blockEl =
+			(range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+				? (range.commonAncestorContainer as Element)
+				: range.commonAncestorContainer.parentElement
+			)?.closest("p, li, blockquote, td, th, h1, h2, h3, h4, h5, h6, div") ?? previewEl;
+
+		const beforeRange = document.createRange();
+		beforeRange.setStart(blockEl, 0);
+		beforeRange.setEnd(range.startContainer, range.startOffset);
+		const beforeText = beforeRange.toString().replace(/\s+/g, " ").trim();
+		if (beforeText) {
+			contextBefore = beforeText.slice(-32).trim() || undefined;
+		}
+
+		const afterRange = document.createRange();
+		afterRange.setStart(range.endContainer, range.endOffset);
+		afterRange.setEnd(blockEl, blockEl.childNodes.length);
+		const afterText = afterRange.toString().replace(/\s+/g, " ").trim();
+		if (afterText) {
+			contextAfter = afterText.slice(0, 32).trim() || undefined;
+		}
+	} catch {
+		// DOM range boundary errors are non-fatal; anchor alone is still usable
+	}
+
+	return { anchor, contextBefore, contextAfter };
 }
 
 /**
@@ -36,8 +125,10 @@ export class ReadingViewController {
 	private store: CommentStore;
 	private callbacks: ReadingViewCallbacks;
 	private panelStateByNote = new Map<string, PanelState>();
+	private replyDrafts = new Map<string, string>();
 	private renderComponents = new Map<HTMLElement, Component>();
 	private refreshTimers = new Map<string, number>();
+	private viewRenderSeq = new WeakMap<MarkdownView, number>();
 
 	constructor(app: App, store: CommentStore, callbacks: ReadingViewCallbacks) {
 		this.app = app;
@@ -46,12 +137,22 @@ export class ReadingViewController {
 	}
 
 	private getPanelState(notePath: string, openCount: number): PanelState {
-		const existing = this.panelStateByNote.get(notePath);
-		if (existing) return existing;
 		const settings = this.callbacks.getSettings();
+		const existing = this.panelStateByNote.get(notePath);
+		if (existing) {
+			if (!existing.userToggledExpanded) {
+				existing.expanded = openCount > 0;
+			}
+			if (!existing.userToggledResolved) {
+				existing.showResolved = settings.showResolvedByDefault;
+			}
+			return existing;
+		}
 		const created: PanelState = {
 			expanded: openCount > 0,
+			userToggledExpanded: false,
 			showResolved: settings.showResolvedByDefault,
+			userToggledResolved: false,
 			replyingThreadId: null,
 		};
 		this.panelStateByNote.set(notePath, created);
@@ -62,6 +163,11 @@ export class ReadingViewController {
 	 * Invoked by `plugin.registerMarkdownPostProcessor` for every rendered markdown section in Reading Mode.
 	 */
 	async postProcessSection(el: HTMLElement, ctx: MarkdownPostProcessorContext): Promise<void> {
+		// Never process markdown rendered inside our own comment panels, sidebar, modals, or note embeds
+		if (isInsidePluginUiOrEmbed(el)) {
+			return;
+		}
+
 		const settings = this.callbacks.getSettings();
 		if (!settings.showInReadingMode) {
 			return;
@@ -71,7 +177,7 @@ export class ReadingViewController {
 			return;
 		}
 
-		// Schedule a lightweight debounced refresh of the Reading Mode top panel for this note
+		// Ensure the Reading Mode panel is mounted (a no-op if already mounted and up-to-date)
 		this.schedulePanelRefresh(notePath);
 
 		if (!settings.highlightAnchors) {
@@ -83,6 +189,11 @@ export class ReadingViewController {
 			return;
 		}
 
+		// Re-check after async read in case element is now inside plugin UI or detached
+		if (isInsidePluginUiOrEmbed(el)) {
+			return;
+		}
+
 		const openCount = threads.filter((t) => t.status === "open").length;
 		const state = this.getPanelState(notePath, openCount);
 		const visibleThreads = threads.filter(
@@ -90,13 +201,18 @@ export class ReadingViewController {
 		);
 
 		for (const thread of visibleThreads) {
-			highlightAnchorInElement(el, thread, (threadId) => {
-				this.callbacks.onOpenThread(notePath, threadId);
-			});
+			highlightAnchorInElement(
+				el,
+				thread,
+				(threadId) => {
+					this.callbacks.onOpenThread(notePath, threadId);
+				},
+				{ requireContextMatch: true }
+			);
 		}
 	}
 
-	schedulePanelRefresh(notePath: string): void {
+	schedulePanelRefresh(notePath: string, reapplyHighlights = false): void {
 		const normalized = normalizeVaultPath(notePath);
 		if (!normalized) return;
 		const existing = this.refreshTimers.get(normalized);
@@ -105,7 +221,7 @@ export class ReadingViewController {
 		}
 		const timer = window.setTimeout(() => {
 			this.refreshTimers.delete(normalized);
-			void this.refreshViewsForNote(normalized, false);
+			void this.refreshViewsForNote(normalized, reapplyHighlights);
 		}, 40);
 		this.refreshTimers.set(normalized, timer);
 	}
@@ -115,7 +231,11 @@ export class ReadingViewController {
 	 * When `reapplyHighlights` is true (e.g. after a comment is added/edited/resolved or synced from a bot),
 	 * clears and re-applies inline anchor highlights in the live Reading Mode DOM without reloading the note.
 	 */
-	async refreshViewsForNote(targetNotePath?: string, reapplyHighlights = true): Promise<void> {
+	async refreshViewsForNote(
+		targetNotePath?: string,
+		reapplyHighlights = true,
+		forcePanelRender = false
+	): Promise<void> {
 		const normalizedTarget = targetNotePath ? normalizeVaultPath(targetNotePath) : null;
 		const views: MarkdownView[] = [];
 
@@ -130,9 +250,9 @@ export class ReadingViewController {
 			}
 		});
 
-		for (const view of views) {
-			await this.renderView(view, reapplyHighlights);
-		}
+		await Promise.all(
+			views.map((view) => this.renderView(view, reapplyHighlights, forcePanelRender))
+		);
 	}
 
 	private getPreviewSizer(view: MarkdownView): HTMLElement | null {
@@ -141,13 +261,24 @@ export class ReadingViewController {
 		);
 	}
 
-	private async renderView(view: MarkdownView, reapplyHighlights: boolean): Promise<void> {
+	private isInPreviewMode(view: MarkdownView): boolean {
+		return typeof view.getMode === "function" ? view.getMode() === "preview" : false;
+	}
+
+	private async renderView(
+		view: MarkdownView,
+		reapplyHighlights: boolean,
+		forcePanelRender: boolean
+	): Promise<void> {
 		const file = view.file;
 		if (!file) return;
 
 		const notePath = normalizeVaultPath(file.path);
 		const sizer = this.getPreviewSizer(view);
 		if (!sizer) return;
+
+		const seq = (this.viewRenderSeq.get(view) ?? 0) + 1;
+		this.viewRenderSeq.set(view, seq);
 
 		const settings = this.callbacks.getSettings();
 		if (!settings.showInReadingMode || this.store.isCommentFile(notePath)) {
@@ -156,23 +287,42 @@ export class ReadingViewController {
 			return;
 		}
 
+		// Do not mount or re-render Reading Mode panels into hidden preview DOM while in Edit / Live Preview mode
+		if (!this.isInPreviewMode(view)) {
+			// If the hidden sizer still carries a stale panel from a previous note, remove it cleanly
+			const stalePanel = sizer.querySelector<HTMLElement>(":scope > .vc-reading-panel");
+			if (stalePanel && stalePanel.dataset.vcNotePath !== notePath) {
+				this.removePanelFromSizer(sizer);
+			}
+			return;
+		}
+
 		const threads = await this.store.getThreadsForNote(notePath);
+		if (this.viewRenderSeq.get(view) !== seq) {
+			return;
+		}
+		if (!view.file || normalizeVaultPath(view.file.path) !== notePath || !this.isInPreviewMode(view)) {
+			return;
+		}
+
 		const openThreads = threads.filter((t) => t.status === "open");
 		const resolvedThreads = threads.filter((t) => t.status === "resolved");
 		const state = this.getPanelState(notePath, openThreads.length);
 
 		if (reapplyHighlights) {
 			clearHighlightsInElement(sizer);
-			if (settings.highlightAnchors && threads.length > 0) {
-				const toHighlight = threads.filter(
-					(t) => t.anchor && (t.status === "open" || state.showResolved)
-				);
-				for (const thread of toHighlight) {
-					highlightAnchorInElement(sizer, thread, (threadId) => {
-						this.callbacks.onOpenThread(notePath, threadId);
-					});
-				}
+		}
+		if (settings.highlightAnchors && threads.length > 0) {
+			const toHighlight = threads.filter(
+				(t) => t.anchor && (t.status === "open" || state.showResolved)
+			);
+			for (const thread of toHighlight) {
+				highlightAnchorInElement(sizer, thread, (threadId) => {
+					this.callbacks.onOpenThread(notePath, threadId);
+				});
 			}
+		} else if (!settings.highlightAnchors) {
+			clearHighlightsInElement(sizer);
 		}
 
 		if (threads.length === 0 && !settings.alwaysShowReadingBar) {
@@ -180,7 +330,17 @@ export class ReadingViewController {
 			return;
 		}
 
-		await this.mountOrUpdatePanel(sizer, notePath, threads, openThreads.length, resolvedThreads.length, state);
+		await this.mountOrUpdatePanel(
+			view,
+			sizer,
+			notePath,
+			threads,
+			openThreads.length,
+			resolvedThreads.length,
+			state,
+			seq,
+			forcePanelRender
+		);
 	}
 
 	private removePanelFromSizer(sizer: HTMLElement): void {
@@ -195,139 +355,208 @@ export class ReadingViewController {
 		}
 	}
 
+	private positionPanelInSizer(sizer: HTMLElement, panel: HTMLElement): void {
+		// Place nicely below frontmatter/inline title header (and never above Obsidian's virtual scroll pusher)
+		const anchorNode =
+			sizer.querySelector(":scope > .mod-header") ??
+			sizer.querySelector(":scope > .frontmatter-container") ??
+			sizer.querySelector(":scope > .metadata-container") ??
+			sizer.querySelector(":scope > .markdown-preview-pusher");
+
+		if (anchorNode) {
+			if (panel.parentElement !== sizer || panel.previousElementSibling !== anchorNode) {
+				sizer.insertBefore(panel, anchorNode.nextSibling);
+			}
+		} else if (panel.parentElement !== sizer) {
+			sizer.prepend(panel);
+		}
+	}
+
 	private async mountOrUpdatePanel(
+		view: MarkdownView,
 		sizer: HTMLElement,
 		notePath: string,
 		threads: CommentThread[],
 		openCount: number,
 		resolvedCount: number,
-		state: PanelState
+		state: PanelState,
+		seq: number,
+		forceRender: boolean
 	): Promise<void> {
 		let panel = sizer.querySelector<HTMLElement>(":scope > .vc-reading-panel");
-		if (!panel) {
-			panel = document.createElement("section");
-			panel.className = "vc-reading-panel";
-			panel.setAttribute("aria-label", "Note comments");
+		const authorName = this.callbacks.getAuthorName();
+		const renderKey = computePanelRenderKey(notePath, threads, state, authorName);
 
-			// Place nicely below frontmatter/inline title header if present
-			const anchorNode =
-				sizer.querySelector(":scope > .mod-header") ??
-				sizer.querySelector(":scope > .frontmatter-container") ??
-				sizer.querySelector(":scope > .metadata-container");
-			if (anchorNode && anchorNode.nextSibling) {
-				sizer.insertBefore(panel, anchorNode.nextSibling);
-			} else if (anchorNode) {
-				sizer.appendChild(panel);
-			} else {
-				sizer.prepend(panel);
+		// Skip rebuilding DOM if panel is already up-to-date (prevents flicker & lost focus while scrolling)
+		if (panel && !forceRender && panel.dataset.vcRenderKey === renderKey) {
+			this.positionPanelInSizer(sizer, panel);
+			return;
+		}
+
+		// Preserve any in-progress reply textarea text before rebuilding
+		if (panel) {
+			const activeTextarea = panel.querySelector<HTMLTextAreaElement>(".vc-reply-textarea");
+			if (activeTextarea && state.replyingThreadId) {
+				this.replyDrafts.set(`${notePath}::${state.replyingThreadId}`, activeTextarea.value);
 			}
 		}
 
-		// Clean previous MarkdownRenderer component
-		const prevComp = this.renderComponents.get(panel);
-		if (prevComp) {
-			prevComp.unload();
-		}
+		// Build new content offscreen first so overlapping async renders never produce partial or duplicate DOM
+		const staging = document.createElement("div");
+		staging.dataset.vcCommentRender = "true";
 		const comp = new Component();
 		comp.load();
-		this.renderComponents.set(panel, comp);
 
-		panel.empty();
+		try {
+			// Summary bar
+			const bar = staging.createDiv({ cls: "vc-reading-bar" });
 
-		// Summary bar
-		const bar = panel.createDiv({ cls: "vc-reading-bar" });
-
-		const toggleBtn = bar.createEl("button", {
-			cls: "vc-reading-toggle",
-			attr: {
-				type: "button",
-				"aria-expanded": state.expanded ? "true" : "false",
-			},
-		});
-		toggleBtn.createSpan({
-			cls: "vc-chevron",
-			text: state.expanded ? "▾" : "▸",
-		});
-
-		const summaryParts: string[] = [];
-		if (openCount > 0) summaryParts.push(`${openCount} open`);
-		if (resolvedCount > 0) summaryParts.push(`${resolvedCount} resolved`);
-		const summaryLabel =
-			summaryParts.length > 0 ? `Comments (${summaryParts.join(" · ")})` : "Comments (0)";
-		toggleBtn.createSpan({ text: summaryLabel, cls: "vc-reading-summary" });
-
-		toggleBtn.addEventListener("click", () => {
-			state.expanded = !state.expanded;
-			void this.refreshViewsForNote(notePath, false);
-		});
-
-		const barActions = bar.createDiv({ cls: "vc-reading-actions" });
-
-		if (resolvedCount > 0) {
-			const resToggle = barActions.createEl("button", {
-				text: state.showResolved ? "Hide resolved" : `Show resolved (${resolvedCount})`,
-				cls: "vc-btn-xs",
-				attr: { type: "button" },
+			const toggleBtn = bar.createEl("button", {
+				cls: "vc-reading-toggle",
+				attr: {
+					type: "button",
+					"aria-expanded": state.expanded ? "true" : "false",
+				},
 			});
-			resToggle.addEventListener("click", () => {
-				state.showResolved = !state.showResolved;
-				void this.refreshViewsForNote(notePath, true);
+			toggleBtn.createSpan({
+				cls: "vc-chevron",
+				text: state.expanded ? "▾" : "▸",
 			});
-		}
 
-		const addBtn = barActions.createEl("button", {
-			text: "+ Comment",
-			cls: "vc-btn-xs mod-cta",
-			attr: {
-				type: "button",
-				title: "Add a comment (uses selected text if any)",
-			},
-		});
-		// Capture current selection on mousedown/pointerdown before button focus clears it
-		let pendingSelection = "";
-		addBtn.addEventListener("pointerdown", () => {
-			const sel = window.getSelection()?.toString().trim() ?? "";
-			pendingSelection = sel;
-		});
-		addBtn.addEventListener("click", () => {
-			const sel = pendingSelection || window.getSelection()?.toString().trim() || "";
-			pendingSelection = "";
-			this.callbacks.onAddCommentFromReading(notePath, sel || undefined);
-		});
+			const summaryParts: string[] = [];
+			if (openCount > 0) summaryParts.push(`${openCount} open`);
+			if (resolvedCount > 0) summaryParts.push(`${resolvedCount} resolved`);
+			const summaryLabel =
+				summaryParts.length > 0 ? `Comments (${summaryParts.join(" · ")})` : "Comments (0)";
+			toggleBtn.createSpan({ text: summaryLabel, cls: "vc-reading-summary" });
 
-		if (threads.length > 0) {
-			const rawBtn = barActions.createEl("button", {
-				text: "File",
-				cls: "vc-btn-xs",
-				attr: { type: "button", title: "Open plain-text .comments.md file" },
+			toggleBtn.addEventListener("click", () => {
+				state.expanded = !state.expanded;
+				state.userToggledExpanded = true;
+				void this.refreshViewsForNote(notePath, false, true);
 			});
-			rawBtn.addEventListener("click", () => {
-				void this.store.openRawCommentFile(notePath);
+
+			const barActions = bar.createDiv({ cls: "vc-reading-actions" });
+
+			if (resolvedCount > 0) {
+				const resToggle = barActions.createEl("button", {
+					text: state.showResolved ? "Hide resolved" : `Show resolved (${resolvedCount})`,
+					cls: "vc-btn-xs",
+					attr: { type: "button" },
+				});
+				resToggle.addEventListener("click", () => {
+					state.showResolved = !state.showResolved;
+					state.userToggledResolved = true;
+					void this.refreshViewsForNote(notePath, true, true);
+				});
+			}
+
+			const addBtn = barActions.createEl("button", {
+				text: "+ Comment",
+				cls: "vc-btn-xs mod-cta",
+				attr: {
+					type: "button",
+					title: "Add a comment (uses selected text if any)",
+				},
 			});
-		}
-
-		if (!state.expanded) {
-			return;
-		}
-
-		const visibleThreads = threads.filter(
-			(t) => t.status === "open" || state.showResolved
-		);
-
-		const listEl = panel.createDiv({ cls: "vc-reading-thread-list" });
-		if (visibleThreads.length === 0) {
-			listEl.createDiv({
-				text:
-					resolvedCount > 0
-						? "All comment threads are resolved."
-						: "No comments on this note yet.",
-				cls: "vc-empty-state",
+			// Capture current selection before button focus clears it (desktop + mobile)
+			let pendingSelection: PreviewSelectionContext | null = null;
+			const captureSelection = () => {
+				const sel = extractPreviewSelectionContext(view);
+				if (sel) {
+					pendingSelection = sel;
+				}
+			};
+			addBtn.addEventListener("pointerdown", captureSelection);
+			addBtn.addEventListener("mousedown", captureSelection);
+			addBtn.addEventListener("touchstart", captureSelection, { passive: true });
+			addBtn.addEventListener("click", () => {
+				const sel = pendingSelection ?? extractPreviewSelectionContext(view);
+				pendingSelection = null;
+				this.callbacks.onAddCommentFromReading(notePath, sel ?? undefined);
 			});
-			return;
-		}
 
-		for (const thread of visibleThreads) {
-			await this.renderThreadCard(listEl, sizer, notePath, thread, state, comp);
+			if (threads.length > 0) {
+				const rawBtn = barActions.createEl("button", {
+					text: "File",
+					cls: "vc-btn-xs",
+					attr: { type: "button", title: "Open plain-text .comments.md file" },
+				});
+				rawBtn.addEventListener("click", () => {
+					void this.store.openRawCommentFile(notePath);
+				});
+			}
+
+			if (state.expanded) {
+				const visibleThreads = threads.filter(
+					(t) => t.status === "open" || state.showResolved
+				);
+
+				const listEl = staging.createDiv({ cls: "vc-reading-thread-list" });
+				if (visibleThreads.length === 0) {
+					listEl.createDiv({
+						text:
+							resolvedCount > 0
+								? "All comment threads are resolved."
+								: "No comments on this note yet.",
+						cls: "vc-empty-state",
+					});
+				} else {
+					for (const thread of visibleThreads) {
+						await this.renderThreadCard(listEl, sizer, notePath, thread, state, comp);
+						if (this.viewRenderSeq.get(view) !== seq) {
+							comp.unload();
+							return;
+						}
+					}
+				}
+			}
+
+			// Final staleness check before committing to live DOM
+			if (
+				this.viewRenderSeq.get(view) !== seq ||
+				!view.file ||
+				normalizeVaultPath(view.file.path) !== notePath ||
+				!this.isInPreviewMode(view)
+			) {
+				comp.unload();
+				return;
+			}
+
+			panel = sizer.querySelector<HTMLElement>(":scope > .vc-reading-panel");
+			if (!panel) {
+				panel = document.createElement("section");
+				panel.className = "vc-reading-panel";
+				panel.setAttribute("aria-label", "Note comments");
+			}
+			this.positionPanelInSizer(sizer, panel);
+
+			const prevComp = this.renderComponents.get(panel);
+			if (prevComp) {
+				prevComp.unload();
+			}
+			this.renderComponents.set(panel, comp);
+
+			panel.empty();
+			while (staging.firstChild) {
+				panel.appendChild(staging.firstChild);
+			}
+			panel.dataset.vcNotePath = notePath;
+			panel.dataset.vcRenderKey = renderKey;
+
+			if (state.replyingThreadId) {
+				const textarea = panel.querySelector<HTMLTextAreaElement>(".vc-reply-textarea");
+				if (textarea) {
+					window.setTimeout(() => {
+						if (textarea.isConnected) {
+							textarea.focus();
+						}
+					}, 10);
+				}
+			}
+		} catch (err) {
+			comp.unload();
+			throw err;
 		}
 	}
 
@@ -359,7 +588,9 @@ export class ReadingViewController {
 				attr: { type: "button", title: "Jump to highlighted text in note" },
 			});
 			anchorBtn.addEventListener("click", () => {
-				this.scrollToHighlight(sizer, thread.id);
+				if (!this.scrollToHighlight(sizer, thread.id)) {
+					new Notice("Highlighted text is not currently visible in the note.");
+				}
 			});
 		} else {
 			left.createSpan({ text: "Note comment", cls: "vc-note-level-label" });
@@ -373,7 +604,7 @@ export class ReadingViewController {
 		});
 		replyToggle.addEventListener("click", () => {
 			state.replyingThreadId = state.replyingThreadId === thread.id ? null : thread.id;
-			void this.refreshViewsForNote(notePath, false);
+			void this.refreshViewsForNote(notePath, false, true);
 		});
 
 		const statusBtn = actions.createEl("button", {
@@ -420,6 +651,7 @@ export class ReadingViewController {
 			});
 
 			const bodyEl = msgEl.createDiv({ cls: "vc-message-body markdown-rendered" });
+			bodyEl.dataset.vcCommentRender = "true";
 			await MarkdownRenderer.render(
 				this.app,
 				msg.body || "_(empty)_",
@@ -431,6 +663,7 @@ export class ReadingViewController {
 
 		// Inline reply box (when toggled open)
 		if (state.replyingThreadId === thread.id) {
+			const draftKey = `${notePath}::${thread.id}`;
 			const replyBox = card.createDiv({ cls: "vc-reply-box" });
 			const input = replyBox.createEl("textarea", {
 				cls: "vc-textarea vc-reply-textarea",
@@ -439,18 +672,33 @@ export class ReadingViewController {
 					placeholder: `Reply as ${this.callbacks.getAuthorName()}...`,
 				},
 			});
+			input.value = this.replyDrafts.get(draftKey) ?? "";
+			input.addEventListener("input", () => {
+				this.replyDrafts.set(draftKey, input.value);
+			});
 
 			const submit = async () => {
 				const text = input.value.trim();
 				if (!text) return;
 				sendBtn.disabled = true;
-				await this.store.addReply(
-					notePath,
-					thread.id,
-					this.callbacks.getAuthorName(),
-					text
-				);
+				const prevReplying = state.replyingThreadId;
+				// Clear replyingThreadId before write so the store onChange re-render closes the box
 				state.replyingThreadId = null;
+				this.replyDrafts.delete(draftKey);
+				try {
+					await this.store.addReply(
+						notePath,
+						thread.id,
+						this.callbacks.getAuthorName(),
+						text
+					);
+				} catch (err) {
+					console.error("[Vault Comments] Failed saving reply:", err);
+					new Notice("Could not save reply. Check console for details.");
+					state.replyingThreadId = prevReplying;
+					this.replyDrafts.set(draftKey, text);
+					sendBtn.disabled = false;
+				}
 			};
 
 			input.addEventListener("keydown", (evt) => {
@@ -468,7 +716,8 @@ export class ReadingViewController {
 			});
 			cancelBtn.addEventListener("click", () => {
 				state.replyingThreadId = null;
-				void this.refreshViewsForNote(notePath, false);
+				this.replyDrafts.delete(draftKey);
+				void this.refreshViewsForNote(notePath, false, true);
 			});
 
 			const sendBtn = row.createEl("button", {
@@ -479,8 +728,6 @@ export class ReadingViewController {
 			sendBtn.addEventListener("click", () => {
 				void submit();
 			});
-
-			window.setTimeout(() => input.focus(), 10);
 		}
 	}
 
@@ -517,5 +764,6 @@ export class ReadingViewController {
 			comp.unload();
 		}
 		this.renderComponents.clear();
+		this.replyDrafts.clear();
 	}
 }

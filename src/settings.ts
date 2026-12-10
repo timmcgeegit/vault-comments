@@ -5,10 +5,27 @@ import type { StorageMode } from "./types";
 
 export class VaultCommentsSettingTab extends PluginSettingTab {
 	plugin: VaultCommentsPlugin;
+	private folderDebounceTimer: number | null = null;
+	private pendingFolderValue: string | null = null;
 
 	constructor(app: App, plugin: VaultCommentsPlugin) {
 		super(app, plugin);
 		this.plugin = plugin;
+	}
+
+	hide(): void {
+		if (this.folderDebounceTimer !== null) {
+			window.clearTimeout(this.folderDebounceTimer);
+			this.folderDebounceTimer = null;
+		}
+		if (this.pendingFolderValue !== null) {
+			const next = normalizeCommentsFolder(this.pendingFolderValue);
+			this.pendingFolderValue = null;
+			if (next !== this.plugin.settings.commentsFolder) {
+				this.plugin.settings.commentsFolder = next;
+				void this.plugin.saveSettings({ clearCache: true });
+			}
+		}
 	}
 
 	display(): void {
@@ -82,9 +99,7 @@ export class VaultCommentsSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.storageMode)
 					.onChange(async (value) => {
 						this.plugin.settings.storageMode = value as StorageMode;
-						await this.plugin.saveSettings();
-						this.plugin.store.clearCache();
-						this.plugin.refreshAllViews();
+						await this.plugin.saveSettings({ clearCache: true });
 						this.display();
 					})
 			);
@@ -99,11 +114,23 @@ export class VaultCommentsSettingTab extends PluginSettingTab {
 					text
 						.setPlaceholder("_comments")
 						.setValue(this.plugin.settings.commentsFolder)
-						.onChange(async (value) => {
-							this.plugin.settings.commentsFolder = normalizeCommentsFolder(value);
-							await this.plugin.saveSettings();
-							this.plugin.store.clearCache();
-							this.plugin.refreshAllViews();
+						.onChange((value) => {
+							this.pendingFolderValue = value;
+							if (this.folderDebounceTimer !== null) {
+								window.clearTimeout(this.folderDebounceTimer);
+							}
+							this.folderDebounceTimer = window.setTimeout(() => {
+								this.folderDebounceTimer = null;
+								const pending = this.pendingFolderValue;
+								this.pendingFolderValue = null;
+								if (pending !== null) {
+									const next = normalizeCommentsFolder(pending);
+									if (next !== this.plugin.settings.commentsFolder) {
+										this.plugin.settings.commentsFolder = next;
+										void this.plugin.saveSettings({ clearCache: true });
+									}
+								}
+							}, 300);
 						})
 				);
 		}
@@ -134,7 +161,6 @@ export class VaultCommentsSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.showInReadingMode = value;
 						await this.plugin.saveSettings();
-						this.plugin.refreshAllViews();
 					})
 			);
 
@@ -147,7 +173,6 @@ export class VaultCommentsSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.highlightAnchors = value;
 						await this.plugin.saveSettings();
-						this.plugin.refreshAllViews();
 					})
 			);
 
@@ -160,7 +185,6 @@ export class VaultCommentsSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.showResolvedByDefault = value;
 						await this.plugin.saveSettings();
-						this.plugin.refreshAllViews();
 					})
 			);
 
@@ -175,7 +199,6 @@ export class VaultCommentsSettingTab extends PluginSettingTab {
 					.onChange(async (value) => {
 						this.plugin.settings.alwaysShowReadingBar = value;
 						await this.plugin.saveSettings();
-						this.plugin.refreshAllViews();
 					})
 			);
 	}

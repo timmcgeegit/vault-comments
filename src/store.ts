@@ -24,10 +24,28 @@ import {
 
 export type StoreChangeListener = (notePath: string) => void;
 
+const SELF_EVENT_SUPPRESS_MS = 1000;
+
+function cloneDocument(doc: CommentDocument): CommentDocument {
+	return {
+		...doc,
+		extraFrontmatter: { ...doc.extraFrontmatter },
+		threads: doc.threads.map((t) => ({
+			...t,
+			extraMeta: { ...t.extraMeta },
+			messages: t.messages.map((m) => ({ ...m })),
+		})),
+	};
+}
+
 export class CommentStore {
 	private app: App;
 	private getSettings: () => VaultCommentsSettings;
 	private cache = new Map<string, CommentDocument | null>();
+	private inFlightReads = new Map<string, Promise<CommentDocument | null>>();
+	private versionByNote = new Map<string, number>();
+	private writeQueues = new Map<string, Promise<unknown>>();
+	private suppressedEvents = new Map<string, { count: number; expiresAt: number }>();
 	private listeners = new Set<StoreChangeListener>();
 
 	constructor(app: App, getSettings: () => VaultCommentsSettings) {
@@ -42,6 +60,66 @@ export class CommentStore {
 		};
 	}
 
+	private getVersion(notePath: string): number {
+		return this.versionByNote.get(notePath) ?? 0;
+	}
+
+	private bumpVersion(notePath: string): number {
+		const next = this.getVersion(notePath) + 1;
+		this.versionByNote.set(notePath, next);
+		this.inFlightReads.delete(notePath);
+		return next;
+	}
+
+	private suppressNextVaultEvent(filePath: string, count = 1): void {
+		const key = normalizeVaultPath(filePath);
+		const now = Date.now();
+		const existing = this.suppressedEvents.get(key);
+		const prevCount = existing && existing.expiresAt > now ? existing.count : 0;
+		this.suppressedEvents.set(key, {
+			count: prevCount + count,
+			expiresAt: now + SELF_EVENT_SUPPRESS_MS,
+		});
+	}
+
+	private rollbackSuppressedVaultEvent(filePath: string, count = 1): void {
+		const key = normalizeVaultPath(filePath);
+		const existing = this.suppressedEvents.get(key);
+		if (!existing) return;
+		existing.count -= count;
+		if (existing.count <= 0) {
+			this.suppressedEvents.delete(key);
+		}
+	}
+
+	private consumeSuppressedVaultEvent(filePath: string): boolean {
+		const key = normalizeVaultPath(filePath);
+		const existing = this.suppressedEvents.get(key);
+		if (!existing) return false;
+		if (existing.expiresAt <= Date.now()) {
+			this.suppressedEvents.delete(key);
+			return false;
+		}
+		existing.count -= 1;
+		if (existing.count <= 0) {
+			this.suppressedEvents.delete(key);
+		}
+		return true;
+	}
+
+	private enqueueWrite<T>(notePath: string, task: () => Promise<T>): Promise<T> {
+		const normalized = normalizeVaultPath(notePath);
+		const prev = this.writeQueues.get(normalized) ?? Promise.resolve();
+		const run = prev.catch(() => undefined).then(task);
+		const tracked = run.finally(() => {
+			if (this.writeQueues.get(normalized) === tracked) {
+				this.writeQueues.delete(normalized);
+			}
+		});
+		this.writeQueues.set(normalized, tracked);
+		return run;
+	}
+
 	private emitChange(notePath: string): void {
 		const normalized = normalizeVaultPath(notePath);
 		for (const listener of this.listeners) {
@@ -54,7 +132,14 @@ export class CommentStore {
 	}
 
 	clearCache(): void {
+		for (const key of this.cache.keys()) {
+			this.bumpVersion(key);
+		}
+		for (const key of this.inFlightReads.keys()) {
+			this.bumpVersion(key);
+		}
 		this.cache.clear();
+		this.inFlightReads.clear();
 	}
 
 	getCommentPathForNote(notePath: string): string {
@@ -83,24 +168,45 @@ export class CommentStore {
 			return this.cache.get(normalized) ?? null;
 		}
 
-		const commentPath = normalizePath(this.getCommentPathForNote(normalized));
-		const abstractFile = this.app.vault.getAbstractFileByPath(commentPath);
-		if (!(abstractFile instanceof TFile)) {
-			this.cache.set(normalized, null);
-			return null;
+		const existingRead = this.inFlightReads.get(normalized);
+		if (existingRead) {
+			return existingRead;
 		}
 
-		try {
-			const raw = await this.app.vault.read(abstractFile);
-			const doc = parseCommentDocument(raw, normalized);
-			if (!doc.target) {
-				doc.target = normalized;
+		const readVersion = this.getVersion(normalized);
+		const readPromise = (async (): Promise<CommentDocument | null> => {
+			const commentPath = normalizePath(this.getCommentPathForNote(normalized));
+			const abstractFile = this.app.vault.getAbstractFileByPath(commentPath);
+			if (!(abstractFile instanceof TFile)) {
+				if (this.getVersion(normalized) === readVersion) {
+					this.cache.set(normalized, null);
+				}
+				return null;
 			}
-			this.cache.set(normalized, doc);
-			return doc;
-		} catch (err) {
-			console.error(`[Vault Comments] Failed reading ${commentPath}:`, err);
-			return null;
+
+			try {
+				const raw = await this.app.vault.read(abstractFile);
+				const doc = parseCommentDocument(raw, normalized);
+				if (!doc.target) {
+					doc.target = normalized;
+				}
+				if (this.getVersion(normalized) === readVersion) {
+					this.cache.set(normalized, doc);
+				}
+				return doc;
+			} catch (err) {
+				console.error(`[Vault Comments] Failed reading ${commentPath}:`, err);
+				return null;
+			}
+		})();
+
+		this.inFlightReads.set(normalized, readPromise);
+		try {
+			return await readPromise;
+		} finally {
+			if (this.inFlightReads.get(normalized) === readPromise) {
+				this.inFlightReads.delete(normalized);
+			}
 		}
 	}
 
@@ -139,8 +245,15 @@ export class CommentStore {
 
 		if (doc.threads.length === 0) {
 			if (existing instanceof TFile) {
-				await this.app.vault.delete(existing);
+				this.suppressNextVaultEvent(commentPath);
+				try {
+					await this.app.vault.delete(existing);
+				} catch (err) {
+					this.rollbackSuppressedVaultEvent(commentPath);
+					throw err;
+				}
 			}
+			this.bumpVersion(normalizedNote);
 			this.cache.set(normalizedNote, null);
 			this.emitChange(normalizedNote);
 			return;
@@ -148,65 +261,89 @@ export class CommentStore {
 
 		const content = serializeCommentDocument(doc);
 		if (existing instanceof TFile) {
-			await this.app.vault.modify(existing, content);
+			this.suppressNextVaultEvent(commentPath);
+			try {
+				await this.app.vault.modify(existing, content);
+			} catch (err) {
+				this.rollbackSuppressedVaultEvent(commentPath);
+				throw err;
+			}
 		} else {
 			const parentDir = getParentDir(commentPath);
 			if (parentDir) {
 				await this.ensureFolderExists(parentDir);
 			}
-			await this.app.vault.create(commentPath, content);
+			const rechecked = this.app.vault.getAbstractFileByPath(commentPath);
+			this.suppressNextVaultEvent(commentPath);
+			try {
+				if (rechecked instanceof TFile) {
+					await this.app.vault.modify(rechecked, content);
+				} else {
+					try {
+						await this.app.vault.create(commentPath, content);
+					} catch (createErr) {
+						// Handle unindexed file already present on disk (e.g. just synced)
+						const afterRace = this.app.vault.getAbstractFileByPath(commentPath);
+						if (afterRace instanceof TFile) {
+							await this.app.vault.modify(afterRace, content);
+						} else if (await this.app.vault.adapter.exists(commentPath)) {
+							await this.app.vault.adapter.write(commentPath, content);
+						} else {
+							throw createErr;
+						}
+					}
+				}
+			} catch (err) {
+				this.rollbackSuppressedVaultEvent(commentPath);
+				throw err;
+			}
 		}
 
+		this.bumpVersion(normalizedNote);
 		this.cache.set(normalizedNote, doc);
 		this.emitChange(normalizedNote);
 	}
 
 	async addThread(notePath: string, input: NewThreadInput): Promise<CommentThread> {
 		const normalizedNote = normalizeVaultPath(notePath);
-		const existingDoc = await this.getDocumentForNote(normalizedNote);
-		const doc: CommentDocument = existingDoc
-			? {
-					...existingDoc,
-					extraFrontmatter: { ...existingDoc.extraFrontmatter },
-					threads: existingDoc.threads.map((t) => ({
-						...t,
-						extraMeta: { ...t.extraMeta },
-						messages: [...t.messages],
-					})),
-				}
-			: {
-					schema: SCHEMA_VERSION,
-					target: normalizedNote,
-					extraFrontmatter: {},
-					threads: [],
-				};
+		return this.enqueueWrite(normalizedNote, async () => {
+			const existingDoc = await this.getDocumentForNote(normalizedNote);
+			const doc: CommentDocument = existingDoc
+				? cloneDocument(existingDoc)
+				: {
+						schema: SCHEMA_VERSION,
+						target: normalizedNote,
+						extraFrontmatter: {},
+						threads: [],
+					};
 
-		const existingIds = new Set(doc.threads.map((t) => t.id));
-		let id = generateThreadId();
-		while (existingIds.has(id)) {
-			id = generateThreadId();
-		}
+			const existingIds = new Set(doc.threads.map((t) => t.id));
+			let id = generateThreadId();
+			while (existingIds.has(id)) {
+				id = generateThreadId();
+			}
 
-		const thread: CommentThread = {
-			id,
-			status: "open",
-			anchor: input.anchor?.trim() || undefined,
-			contextBefore: input.contextBefore?.trim() || undefined,
-			contextAfter: input.contextAfter?.trim() || undefined,
-			heading: input.heading?.trim() || undefined,
-			extraMeta: {},
-			messages: [
-				{
-					author: input.author.trim() || "Anonymous",
-					timestamp: nowIsoTimestamp(),
-					body: input.body.trim(),
-				},
-			],
-		};
+			const thread: CommentThread = {
+				id,
+				status: "open",
+				anchor: input.anchor?.trim() || undefined,
+				contextBefore: input.contextBefore?.trim() || undefined,
+				contextAfter: input.contextAfter?.trim() || undefined,
+				heading: input.heading?.trim() || undefined,
+				extraMeta: {},
+				messages: [
+					{
+						author: input.author.trim() || "Anonymous",
+						timestamp: nowIsoTimestamp(),
+						body: input.body.trim(),
+					},
+				],
+			};
 
-		doc.threads.push(thread);
-		await this.writeDocument(normalizedNote, doc);
-		return thread;
+			doc.threads.push(thread);
+			await this.writeDocument(normalizedNote, doc);
+			return thread;
+		});
 	}
 
 	async addReply(
@@ -216,20 +353,23 @@ export class CommentStore {
 		body: string
 	): Promise<CommentMessage | null> {
 		const normalizedNote = normalizeVaultPath(notePath);
-		const doc = await this.getDocumentForNote(normalizedNote);
-		if (!doc) return null;
+		return this.enqueueWrite(normalizedNote, async () => {
+			const existingDoc = await this.getDocumentForNote(normalizedNote);
+			if (!existingDoc) return null;
 
-		const thread = doc.threads.find((t) => t.id === threadId);
-		if (!thread) return null;
+			const doc = cloneDocument(existingDoc);
+			const thread = doc.threads.find((t) => t.id === threadId);
+			if (!thread) return null;
 
-		const message: CommentMessage = {
-			author: author.trim() || "Anonymous",
-			timestamp: nowIsoTimestamp(),
-			body: body.trim(),
-		};
-		thread.messages.push(message);
-		await this.writeDocument(normalizedNote, doc);
-		return message;
+			const message: CommentMessage = {
+				author: author.trim() || "Anonymous",
+				timestamp: nowIsoTimestamp(),
+				body: body.trim(),
+			};
+			thread.messages.push(message);
+			await this.writeDocument(normalizedNote, doc);
+			return message;
+		});
 	}
 
 	async setThreadStatus(
@@ -239,51 +379,60 @@ export class CommentStore {
 		actor: string
 	): Promise<void> {
 		const normalizedNote = normalizeVaultPath(notePath);
-		const doc = await this.getDocumentForNote(normalizedNote);
-		if (!doc) return;
+		await this.enqueueWrite(normalizedNote, async () => {
+			const existingDoc = await this.getDocumentForNote(normalizedNote);
+			if (!existingDoc) return;
 
-		const thread = doc.threads.find((t) => t.id === threadId);
-		if (!thread) return;
+			const doc = cloneDocument(existingDoc);
+			const thread = doc.threads.find((t) => t.id === threadId);
+			if (!thread) return;
 
-		thread.status = status;
-		if (status === "resolved") {
-			thread.resolvedBy = actor.trim() || "Anonymous";
-			thread.resolvedAt = nowIsoTimestamp();
-		} else {
-			delete thread.resolvedBy;
-			delete thread.resolvedAt;
-		}
-		await this.writeDocument(normalizedNote, doc);
+			thread.status = status;
+			if (status === "resolved") {
+				thread.resolvedBy = actor.trim() || "Anonymous";
+				thread.resolvedAt = nowIsoTimestamp();
+			} else {
+				delete thread.resolvedBy;
+				delete thread.resolvedAt;
+			}
+			await this.writeDocument(normalizedNote, doc);
+		});
 	}
 
 	async deleteMessage(notePath: string, threadId: string, messageIndex: number): Promise<void> {
 		const normalizedNote = normalizeVaultPath(notePath);
-		const doc = await this.getDocumentForNote(normalizedNote);
-		if (!doc) return;
+		await this.enqueueWrite(normalizedNote, async () => {
+			const existingDoc = await this.getDocumentForNote(normalizedNote);
+			if (!existingDoc) return;
 
-		const threadIdx = doc.threads.findIndex((t) => t.id === threadId);
-		if (threadIdx === -1) return;
+			const doc = cloneDocument(existingDoc);
+			const threadIdx = doc.threads.findIndex((t) => t.id === threadId);
+			if (threadIdx === -1) return;
 
-		const thread = doc.threads[threadIdx];
-		if (messageIndex < 0 || messageIndex >= thread.messages.length) return;
+			const thread = doc.threads[threadIdx];
+			if (messageIndex < 0 || messageIndex >= thread.messages.length) return;
 
-		thread.messages.splice(messageIndex, 1);
-		if (thread.messages.length === 0) {
-			doc.threads.splice(threadIdx, 1);
-		}
-		await this.writeDocument(normalizedNote, doc);
+			thread.messages.splice(messageIndex, 1);
+			if (thread.messages.length === 0) {
+				doc.threads.splice(threadIdx, 1);
+			}
+			await this.writeDocument(normalizedNote, doc);
+		});
 	}
 
 	async deleteThread(notePath: string, threadId: string): Promise<void> {
 		const normalizedNote = normalizeVaultPath(notePath);
-		const doc = await this.getDocumentForNote(normalizedNote);
-		if (!doc) return;
+		await this.enqueueWrite(normalizedNote, async () => {
+			const existingDoc = await this.getDocumentForNote(normalizedNote);
+			if (!existingDoc) return;
 
-		const nextThreads = doc.threads.filter((t) => t.id !== threadId);
-		if (nextThreads.length === doc.threads.length) return;
+			const doc = cloneDocument(existingDoc);
+			const nextThreads = doc.threads.filter((t) => t.id !== threadId);
+			if (nextThreads.length === doc.threads.length) return;
 
-		doc.threads = nextThreads;
-		await this.writeDocument(normalizedNote, doc);
+			doc.threads = nextThreads;
+			await this.writeDocument(normalizedNote, doc);
+		});
 	}
 
 	/**
@@ -309,6 +458,10 @@ export class CommentStore {
 		if (!targetNote) {
 			return;
 		}
+		if (this.consumeSuppressedVaultEvent(filePath)) {
+			return;
+		}
+		this.bumpVersion(targetNote);
 		this.cache.delete(targetNote);
 		this.emitChange(targetNote);
 	}
@@ -325,11 +478,16 @@ export class CommentStore {
 		const oldTarget = getTargetNotePath(oldPath, settings);
 		const newTarget = getTargetNotePath(newPath, settings);
 		if (oldTarget || newTarget) {
+			if (this.consumeSuppressedVaultEvent(newPath)) {
+				return;
+			}
 			if (oldTarget) {
+				this.bumpVersion(oldTarget);
 				this.cache.delete(oldTarget);
 				this.emitChange(oldTarget);
 			}
 			if (newTarget && newTarget !== oldTarget) {
+				this.bumpVersion(newTarget);
 				this.cache.delete(newTarget);
 				this.emitChange(newTarget);
 			}
@@ -360,18 +518,28 @@ export class CommentStore {
 			if (parentDir) {
 				await this.ensureFolderExists(parentDir);
 			}
-			await this.app.vault.rename(sidecar, newCommentPath);
+			this.suppressNextVaultEvent(newCommentPath, 2);
+			try {
+				await this.app.vault.rename(sidecar, newCommentPath);
 
-			// Update the `target:` frontmatter line in the moved sidecar file
-			const raw = await this.app.vault.read(sidecar);
-			const doc = parseCommentDocument(raw, normalizeVaultPath(newPath));
-			doc.target = normalizeVaultPath(newPath);
-			await this.app.vault.modify(sidecar, serializeCommentDocument(doc));
+				// Update the `target:` frontmatter line in the moved sidecar file
+				const raw = await this.app.vault.read(sidecar);
+				const doc = parseCommentDocument(raw, normalizeVaultPath(newPath));
+				doc.target = normalizeVaultPath(newPath);
+				await this.app.vault.modify(sidecar, serializeCommentDocument(doc));
 
-			this.cache.delete(normalizeVaultPath(oldPath));
-			this.cache.set(normalizeVaultPath(newPath), doc);
-			this.emitChange(normalizeVaultPath(oldPath));
-			this.emitChange(normalizeVaultPath(newPath));
+				const normOld = normalizeVaultPath(oldPath);
+				const normNew = normalizeVaultPath(newPath);
+				this.bumpVersion(normOld);
+				this.bumpVersion(normNew);
+				this.cache.delete(normOld);
+				this.cache.set(normNew, doc);
+				this.emitChange(normOld);
+				this.emitChange(normNew);
+			} catch (innerErr) {
+				this.rollbackSuppressedVaultEvent(newCommentPath, 2);
+				throw innerErr;
+			}
 		} catch (err) {
 			console.error(
 				`[Vault Comments] Failed moving sidecar from ${oldCommentPath} to ${newCommentPath}:`,

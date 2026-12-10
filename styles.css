@@ -39,6 +39,7 @@ mark.vc-highlight-pulse {
 	border-radius: 999px;
 	border: 1px solid var(--background-modifier-border);
 	background: var(--background-secondary);
+	box-shadow: none;
 	color: var(--text-normal);
 	cursor: pointer;
 }

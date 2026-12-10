@@ -133,3 +133,18 @@ test("helper utilities produce valid IDs, initials, and deterministic color buck
 	assert.equal(authorColorIndex("Tim"), authorColorIndex("tim"));
 	assert.ok(authorColorIndex("Antigravity") >= 0 && authorColorIndex("Antigravity") < 8);
 });
+
+test("round-trips quoted YAML frontmatter values with special characters", () => {
+	const doc: CommentDocument = {
+		schema: SCHEMA_VERSION,
+		target: 'notes/Q1: "Launch" Plan.md',
+		extraFrontmatter: {
+			note: 'Contains "quotes" and: colons',
+		},
+		threads: [],
+	};
+	const serialized = serializeCommentDocument(doc);
+	const parsed = parseCommentDocument(serialized);
+	assert.equal(parsed.target, doc.target);
+	assert.equal(parsed.extraFrontmatter.note, doc.extraFrontmatter.note);
+});

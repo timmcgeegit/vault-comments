@@ -7,9 +7,13 @@ import {
 	TFile,
 	type WorkspaceLeaf,
 } from "obsidian";
+import { findAnchorMatch } from "./anchor";
 import { NewCommentModal, ThreadDetailModal } from "./modals";
 import { normalizeVaultPath } from "./paths";
-import { ReadingViewController } from "./readingView";
+import {
+	ReadingViewController,
+	extractPreviewSelectionContext,
+} from "./readingView";
 import { VaultCommentsSettingTab } from "./settings";
 import { CommentsSidebarView, VIEW_TYPE_COMMENTS } from "./sidebarView";
 import { CommentStore } from "./store";
@@ -43,8 +47,8 @@ export default class VaultCommentsPlugin extends Plugin {
 			getSettings: () => this.settings,
 			getAuthorName: () => this.getAuthorName(),
 			onOpenThread: (notePath, threadId) => this.openThread(notePath, threadId),
-			onAddCommentFromReading: (notePath, selectedText) =>
-				this.openNewCommentModal(notePath, selectedText ? { anchor: selectedText } : undefined),
+			onAddCommentFromReading: (notePath, selection) =>
+				this.openNewCommentModal(notePath, selection),
 			onOpenSidebar: () => {
 				void this.activateSidebarView();
 			},
@@ -216,8 +220,10 @@ export default class VaultCommentsPlugin extends Plugin {
 		);
 
 		this.app.workspace.onLayoutReady(() => {
+			// Clear any negative cache entries recorded before Obsidian finished indexing the vault
+			this.store.clearCache();
 			this.decorateAllMarkdownViews();
-			void this.readingView.refreshViewsForNote(undefined, true);
+			void this.readingView.refreshViewsForNote(undefined, true, true);
 		});
 	}
 
@@ -245,8 +251,11 @@ export default class VaultCommentsPlugin extends Plugin {
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded ?? {});
 	}
 
-	async saveSettings(): Promise<void> {
+	async saveSettings(options?: { clearCache?: boolean }): Promise<void> {
 		await this.saveData(this.settings);
+		if (options?.clearCache) {
+			this.store.clearCache();
+		}
 		this.refreshAllViews();
 	}
 
@@ -293,7 +302,7 @@ export default class VaultCommentsPlugin extends Plugin {
 	}
 
 	refreshAllViews(): void {
-		void this.readingView.refreshViewsForNote(undefined, true);
+		void this.readingView.refreshViewsForNote(undefined, true, true);
 		this.app.workspace.getLeavesOfType(VIEW_TYPE_COMMENTS).forEach((leaf) => {
 			if (leaf.view instanceof CommentsSidebarView) {
 				void leaf.view.render();
@@ -313,6 +322,7 @@ export default class VaultCommentsPlugin extends Plugin {
 		if (this.headerButtons.has(view)) return;
 		if (typeof view.addAction !== "function") return;
 
+		let pendingSelection: SelectionContext | null = null;
 		const btn = view.addAction("message-square-plus", "Add comment", () => {
 			const file = view.file;
 			if (!file || file.extension !== "md") return;
@@ -321,9 +331,22 @@ export default class VaultCommentsPlugin extends Plugin {
 				new Notice("Cannot add comments to a .comments.md file.");
 				return;
 			}
-			const selection = this.captureSelectionContext(view);
+			const selection = pendingSelection ?? this.captureSelectionContext(view);
+			pendingSelection = null;
 			this.openNewCommentModal(notePath, selection ?? undefined);
 		});
+
+		// Capture selection before clicking the header button clears Reading Mode DOM selection
+		const captureBeforeClick = () => {
+			const sel = this.captureSelectionContext(view);
+			if (sel) {
+				pendingSelection = sel;
+			}
+		};
+		btn.addEventListener("pointerdown", captureBeforeClick);
+		btn.addEventListener("mousedown", captureBeforeClick);
+		btn.addEventListener("touchstart", captureBeforeClick, { passive: true });
+
 		this.headerButtons.set(view, btn);
 	}
 
@@ -341,18 +364,12 @@ export default class VaultCommentsPlugin extends Plugin {
 
 	private captureSelectionContext(view: MarkdownView): SelectionContext | null {
 		const mode = typeof view.getMode === "function" ? view.getMode() : "source";
-		if (mode === "source" && view.editor) {
-			const ctx = this.extractEditorSelectionContext(view.editor);
-			if (ctx) return ctx;
+		if (mode === "source") {
+			return view.editor ? this.extractEditorSelectionContext(view.editor) : null;
 		}
 
-		// Reading Mode (or fallback) selection via DOM Selection API
-		const domSel = window.getSelection();
-		const selectedText = domSel?.toString().trim() ?? "";
-		if (!selectedText) {
-			return null;
-		}
-		return { anchor: selectedText };
+		// Reading Mode selection strictly scoped to this note's preview content
+		return extractPreviewSelectionContext(view);
 	}
 
 	private extractEditorSelectionContext(editor: Editor): SelectionContext | null {
@@ -470,22 +487,30 @@ export default class VaultCommentsPlugin extends Plugin {
 
 		if (!targetView) return;
 		const view: MarkdownView = targetView;
+		const mode = typeof view.getMode === "function" ? view.getMode() : "source";
 
-		// Try Reading Mode highlight jump first
-		const sizer = view.containerEl.querySelector<HTMLElement>(
-			".markdown-preview-view .markdown-preview-sizer"
-		);
-		if (sizer && this.readingView.scrollToHighlight(sizer, thread.id)) {
-			return;
+		// In Reading Mode, jump to the inline highlight
+		if (mode === "preview") {
+			const sizer = view.containerEl.querySelector<HTMLElement>(
+				".markdown-preview-view .markdown-preview-sizer"
+			);
+			if (sizer && this.readingView.scrollToHighlight(sizer, thread.id)) {
+				return;
+			}
 		}
 
-		// Fallback: locate the anchor string in Edit Mode
+		// In Edit / Live Preview mode (or fallback), locate the anchor using context-aware matching
 		if (thread.anchor && view.editor) {
 			const content = view.editor.getValue();
-			const idx = content.indexOf(thread.anchor);
-			if (idx !== -1) {
-				const from = view.editor.offsetToPos(idx);
-				const to = view.editor.offsetToPos(idx + thread.anchor.length);
+			const match = findAnchorMatch(
+				content,
+				thread.anchor,
+				thread.contextBefore,
+				thread.contextAfter
+			);
+			if (match) {
+				const from = view.editor.offsetToPos(match.start);
+				const to = view.editor.offsetToPos(match.end);
 				view.editor.setSelection(from, to);
 				view.editor.scrollIntoView({ from, to }, true);
 			}
@@ -495,15 +520,17 @@ export default class VaultCommentsPlugin extends Plugin {
 	async activateSidebarView(): Promise<void> {
 		const { workspace } = this.app;
 		let leaf: WorkspaceLeaf | null = workspace.getLeavesOfType(VIEW_TYPE_COMMENTS)[0] ?? null;
+		let created = false;
 		if (!leaf) {
 			leaf = workspace.getRightLeaf(false);
 			if (leaf) {
+				created = true;
 				await leaf.setViewState({ type: VIEW_TYPE_COMMENTS, active: true });
 			}
 		}
 		if (leaf) {
 			await workspace.revealLeaf(leaf);
-			if (leaf.view instanceof CommentsSidebarView) {
+			if (!created && leaf.view instanceof CommentsSidebarView) {
 				leaf.view.syncActiveNote();
 				await leaf.view.render();
 			}

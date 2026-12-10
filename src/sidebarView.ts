@@ -3,6 +3,7 @@ import {
 	ItemView,
 	MarkdownRenderer,
 	MarkdownView,
+	Notice,
 	type WorkspaceLeaf,
 } from "obsidian";
 import { authorColorIndex, authorInitials, formatDisplayTime } from "./format";
@@ -30,6 +31,8 @@ export class CommentsSidebarView extends ItemView {
 	private renderComponent: Component | null = null;
 	private unsubscribeStore: (() => void) | null = null;
 	private confirmDeleteId: string | null = null;
+	private renderSeq = 0;
+	private replyDrafts = new Map<string, string>();
 
 	constructor(leaf: WorkspaceLeaf, callbacks: SidebarViewCallbacks) {
 		super(leaf);
@@ -60,6 +63,7 @@ export class CommentsSidebarView extends ItemView {
 	}
 
 	async onClose(): Promise<void> {
+		this.renderSeq += 1;
 		if (this.unsubscribeStore) {
 			this.unsubscribeStore();
 			this.unsubscribeStore = null;
@@ -141,99 +145,146 @@ export class CommentsSidebarView extends ItemView {
 		}
 	}
 
+	private captureCurrentDrafts(): void {
+		if (!this.currentNotePath) return;
+		const cards = this.contentEl.querySelectorAll<HTMLElement>(".vc-thread-card[data-vc-thread-id]");
+		cards.forEach((card) => {
+			const threadId = card.dataset.vcThreadId;
+			const textarea = card.querySelector<HTMLTextAreaElement>(".vc-reply-textarea");
+			if (threadId && textarea) {
+				const key = `${this.currentNotePath}::${threadId}`;
+				if (textarea.value) {
+					this.replyDrafts.set(key, textarea.value);
+				} else {
+					this.replyDrafts.delete(key);
+				}
+			}
+		});
+	}
+
 	async render(): Promise<void> {
-		this.unloadRenderComponent();
-		this.renderComponent = new Component();
-		this.renderComponent.load();
+		const seq = ++this.renderSeq;
+		this.captureCurrentDrafts();
 
 		const { contentEl } = this;
-		contentEl.empty();
 		contentEl.addClass("vc-sidebar");
 
-		const header = contentEl.createDiv({ cls: "vc-sidebar-header" });
-		const titleRow = header.createDiv({ cls: "vc-sidebar-title-row" });
-		const noteLabel = this.currentNotePath
-			? this.currentNotePath.split("/").pop()?.replace(/\.md$/i, "") ?? this.currentNotePath
-			: "No note selected";
-		titleRow.createDiv({ text: noteLabel, cls: "vc-sidebar-note-title", attr: { title: this.currentNotePath ?? "" } });
-
-		if (!this.currentNotePath) {
-			contentEl.createDiv({
-				text: "Open a Markdown note to view or add comments.",
-				cls: "vc-empty-state",
-			});
-			return;
-		}
-
 		const notePath = this.currentNotePath;
-		const threads = await this.callbacks.store.getThreadsForNote(notePath);
-		const openCount = threads.filter((t) => t.status === "open").length;
-		const resolvedCount = threads.filter((t) => t.status === "resolved").length;
-
-		const headerButtons = titleRow.createDiv({ cls: "vc-btn-group" });
-		const newBtn = headerButtons.createEl("button", {
-			text: "+ Add",
-			cls: "vc-btn-xs mod-cta",
-			attr: { type: "button" },
-		});
-		newBtn.addEventListener("click", () => {
-			this.callbacks.onAddComment(notePath);
-		});
-
-		if (threads.length > 0) {
-			const fileBtn = headerButtons.createEl("button", {
-				text: "File",
-				cls: "vc-btn-xs",
-				attr: { type: "button", title: "Open plain-text .comments.md file" },
-			});
-			fileBtn.addEventListener("click", () => {
-				void this.callbacks.store.openRawCommentFile(notePath);
-			});
-		}
-
-		// Filter tabs
-		const filterBar = header.createDiv({ cls: "vc-filter-tabs" });
-		const tabs: Array<{ key: FilterMode; label: string }> = [
-			{ key: "open", label: `Open (${openCount})` },
-			{ key: "resolved", label: `Resolved (${resolvedCount})` },
-			{ key: "all", label: `All (${threads.length})` },
-		];
-		for (const tab of tabs) {
-			const btn = filterBar.createEl("button", {
-				text: tab.label,
-				cls: `vc-filter-tab ${this.filter === tab.key ? "is-active" : ""}`,
-				attr: { type: "button" },
-			});
-			btn.addEventListener("click", () => {
-				this.filter = tab.key;
-				void this.render();
-			});
-		}
-
-		// Author footer / hint
-		const authorBar = header.createDiv({ cls: "vc-sidebar-author" });
-		authorBar.createSpan({ text: `Commenting as ${this.callbacks.getAuthorName()}` });
-
-		const filtered = threads.filter((t) => {
-			if (this.filter === "open") return t.status === "open";
-			if (this.filter === "resolved") return t.status === "resolved";
-			return true;
-		});
-
-		const listEl = contentEl.createDiv({ cls: "vc-sidebar-list" });
-		if (filtered.length === 0) {
-			listEl.createDiv({
-				text:
-					threads.length === 0
-						? "No comments on this note yet. Click + Add or select text to start a thread."
-						: `No ${this.filter} comment threads.`,
-				cls: "vc-empty-state",
-			});
+		const threads = notePath ? await this.callbacks.store.getThreadsForNote(notePath) : [];
+		if (this.renderSeq !== seq) {
 			return;
 		}
 
-		for (const thread of filtered) {
-			await this.renderThreadCard(listEl, notePath, thread, this.renderComponent);
+		const staging = document.createElement("div");
+		staging.dataset.vcCommentRender = "true";
+		const comp = new Component();
+		comp.load();
+
+		try {
+			const header = staging.createDiv({ cls: "vc-sidebar-header" });
+			const titleRow = header.createDiv({ cls: "vc-sidebar-title-row" });
+			const noteLabel = notePath
+				? notePath.split("/").pop()?.replace(/\.md$/i, "") ?? notePath
+				: "No note selected";
+			titleRow.createDiv({
+				text: noteLabel,
+				cls: "vc-sidebar-note-title",
+				attr: { title: notePath ?? "" },
+			});
+
+			if (!notePath) {
+				staging.createDiv({
+					text: "Open a Markdown note to view or add comments.",
+					cls: "vc-empty-state",
+				});
+			} else {
+				const openCount = threads.filter((t) => t.status === "open").length;
+				const resolvedCount = threads.filter((t) => t.status === "resolved").length;
+
+				const headerButtons = titleRow.createDiv({ cls: "vc-btn-group" });
+				const newBtn = headerButtons.createEl("button", {
+					text: "+ Add",
+					cls: "vc-btn-xs mod-cta",
+					attr: { type: "button" },
+				});
+				newBtn.addEventListener("click", () => {
+					this.callbacks.onAddComment(notePath);
+				});
+
+				if (threads.length > 0) {
+					const fileBtn = headerButtons.createEl("button", {
+						text: "File",
+						cls: "vc-btn-xs",
+						attr: { type: "button", title: "Open plain-text .comments.md file" },
+					});
+					fileBtn.addEventListener("click", () => {
+						void this.callbacks.store.openRawCommentFile(notePath);
+					});
+				}
+
+				// Filter tabs
+				const filterBar = header.createDiv({ cls: "vc-filter-tabs" });
+				const tabs: Array<{ key: FilterMode; label: string }> = [
+					{ key: "open", label: `Open (${openCount})` },
+					{ key: "resolved", label: `Resolved (${resolvedCount})` },
+					{ key: "all", label: `All (${threads.length})` },
+				];
+				for (const tab of tabs) {
+					const btn = filterBar.createEl("button", {
+						text: tab.label,
+						cls: `vc-filter-tab ${this.filter === tab.key ? "is-active" : ""}`,
+						attr: { type: "button" },
+					});
+					btn.addEventListener("click", () => {
+						this.filter = tab.key;
+						void this.render();
+					});
+				}
+
+				// Author footer / hint
+				const authorBar = header.createDiv({ cls: "vc-sidebar-author" });
+				authorBar.createSpan({ text: `Commenting as ${this.callbacks.getAuthorName()}` });
+
+				const filtered = threads.filter((t) => {
+					if (this.filter === "open") return t.status === "open";
+					if (this.filter === "resolved") return t.status === "resolved";
+					return true;
+				});
+
+				const listEl = staging.createDiv({ cls: "vc-sidebar-list" });
+				if (filtered.length === 0) {
+					listEl.createDiv({
+						text:
+							threads.length === 0
+								? "No comments on this note yet. Click + Add or select text to start a thread."
+								: `No ${this.filter} comment threads.`,
+						cls: "vc-empty-state",
+					});
+				} else {
+					for (const thread of filtered) {
+						await this.renderThreadCard(listEl, notePath, thread, comp);
+						if (this.renderSeq !== seq) {
+							comp.unload();
+							return;
+						}
+					}
+				}
+			}
+
+			if (this.renderSeq !== seq) {
+				comp.unload();
+				return;
+			}
+
+			this.unloadRenderComponent();
+			this.renderComponent = comp;
+			contentEl.empty();
+			while (staging.firstChild) {
+				contentEl.appendChild(staging.firstChild);
+			}
+		} catch (err) {
+			comp.unload();
+			throw err;
 		}
 	}
 
@@ -322,6 +373,7 @@ export class CommentsSidebarView extends ItemView {
 			});
 
 			const bodyEl = msgEl.createDiv({ cls: "vc-message-body markdown-rendered" });
+			bodyEl.dataset.vcCommentRender = "true";
 			await MarkdownRenderer.render(
 				this.app,
 				msg.body || "_(empty)_",
@@ -333,6 +385,7 @@ export class CommentsSidebarView extends ItemView {
 
 		// Inline reply box for open threads
 		if (thread.status === "open") {
+			const draftKey = `${notePath}::${thread.id}`;
 			const replyBox = card.createDiv({ cls: "vc-reply-box" });
 			const input = replyBox.createEl("textarea", {
 				cls: "vc-textarea vc-reply-textarea",
@@ -341,17 +394,33 @@ export class CommentsSidebarView extends ItemView {
 					placeholder: "Write a reply...",
 				},
 			});
+			input.value = this.replyDrafts.get(draftKey) ?? "";
+			input.addEventListener("input", () => {
+				if (input.value) {
+					this.replyDrafts.set(draftKey, input.value);
+				} else {
+					this.replyDrafts.delete(draftKey);
+				}
+			});
 
 			const submit = async () => {
 				const text = input.value.trim();
 				if (!text) return;
 				replyBtn.disabled = true;
-				await this.callbacks.store.addReply(
-					notePath,
-					thread.id,
-					this.callbacks.getAuthorName(),
-					text
-				);
+				this.replyDrafts.delete(draftKey);
+				try {
+					await this.callbacks.store.addReply(
+						notePath,
+						thread.id,
+						this.callbacks.getAuthorName(),
+						text
+					);
+				} catch (err) {
+					console.error("[Vault Comments] Failed saving reply:", err);
+					new Notice("Could not save reply. Check console for details.");
+					this.replyDrafts.set(draftKey, text);
+					replyBtn.disabled = false;
+				}
 			};
 
 			input.addEventListener("keydown", (evt) => {

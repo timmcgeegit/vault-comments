@@ -27,11 +27,19 @@ function sanitizeSingleLine(value: string): string {
 
 function unquoteYamlScalar(raw: string): string {
 	const trimmed = raw.trim();
-	if (
-		(trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
-		(trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
-	) {
+	if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+		try {
+			const parsed = JSON.parse(trimmed);
+			if (typeof parsed === "string") {
+				return parsed;
+			}
+		} catch {
+			// Fall back to simple quote stripping for non-JSON YAML double-quoted strings
+		}
 		return trimmed.slice(1, -1);
+	}
+	if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+		return trimmed.slice(1, -1).replace(/''/g, "'");
 	}
 	return trimmed;
 }
