@@ -5,6 +5,6 @@
 	"minAppVersion": "1.4.0",
 	"description": "Plain-text, git-friendly, bot-writable sidecar comments for Obsidian with per-user identity and desktop + mobile Reading Mode rendering.",
 	"author": "Tim McGee / Lumis Labs",
-	"authorUrl": "",
+	"authorUrl": "https://github.com/timmcgeegit",
 	"isDesktopOnly": false
 }
