@@ -4,10 +4,62 @@ import {
 	MarkdownRenderer,
 	Modal,
 	Notice,
+	Platform,
 } from "obsidian";
 import { authorColorIndex, authorInitials, formatDisplayTime } from "./format";
 import type { CommentStore } from "./store";
 import type { CommentThread } from "./types";
+
+/**
+ * Keeps a modal strictly inside `window.visualViewport` on Obsidian Mobile
+ * so its actions and reply buttons stay visible above the iOS/Android virtual keyboard.
+ */
+function attachMobileKeyboardFit(containerEl: HTMLElement, modalEl: HTMLElement): () => void {
+	modalEl.addClass("vc-modal-root");
+	if (!Platform.isMobile) {
+		return () => {
+			modalEl.removeClass("vc-modal-root");
+		};
+	}
+
+	containerEl.addClass("vc-mobile-modal-container");
+
+	const sync = () => {
+		const vv = window.visualViewport;
+		const vpHeight = vv ? vv.height : window.innerHeight;
+		const vpTop = vv ? vv.offsetTop : 0;
+		const topPad = Math.max(12, Math.round(vpTop + 10));
+		const maxH = Math.max(180, Math.floor(vpHeight - 24));
+		containerEl.style.top = `${Math.max(0, Math.round(vpTop))}px`;
+		containerEl.style.height = `${Math.floor(vpHeight)}px`;
+		containerEl.style.paddingTop = `${topPad}px`;
+		containerEl.style.paddingBottom = "12px";
+		modalEl.style.maxHeight = `${maxH}px`;
+	};
+
+	sync();
+	const t1 = window.setTimeout(sync, 120);
+	const t2 = window.setTimeout(sync, 350);
+
+	window.visualViewport?.addEventListener("resize", sync);
+	window.visualViewport?.addEventListener("scroll", sync);
+	window.addEventListener("resize", sync);
+
+	return () => {
+		window.clearTimeout(t1);
+		window.clearTimeout(t2);
+		window.visualViewport?.removeEventListener("resize", sync);
+		window.visualViewport?.removeEventListener("scroll", sync);
+		window.removeEventListener("resize", sync);
+		containerEl.removeClass("vc-mobile-modal-container");
+		containerEl.style.top = "";
+		containerEl.style.height = "";
+		containerEl.style.paddingTop = "";
+		containerEl.style.paddingBottom = "";
+		modalEl.style.maxHeight = "";
+		modalEl.removeClass("vc-modal-root");
+	};
+}
 
 export interface NewCommentModalOptions {
 	notePath: string;
@@ -32,6 +84,7 @@ export class NewCommentModal extends Modal {
 	private anchorValue: string;
 	private bodyValue = "";
 	private submitting = false;
+	private cleanupMobileFit: (() => void) | null = null;
 
 	constructor(app: App, options: NewCommentModalOptions) {
 		super(app);
@@ -43,11 +96,70 @@ export class NewCommentModal extends Modal {
 		const { contentEl } = this;
 		contentEl.empty();
 		contentEl.addClass("vc-modal");
+		this.cleanupMobileFit = attachMobileKeyboardFit(this.containerEl, this.modalEl);
 
-		contentEl.createEl("h3", {
-			text: this.anchorValue ? "Add comment on selection" : "Add comment",
-			cls: "vc-modal-title",
-		});
+		let submitBtn!: HTMLButtonElement;
+		let textarea!: HTMLTextAreaElement;
+
+		const doSubmit = async () => {
+			if (this.submitting) return;
+			const trimmed = this.bodyValue.trim();
+			if (!trimmed) {
+				new Notice("Please enter a comment before saving.");
+				textarea?.focus();
+				return;
+			}
+			this.submitting = true;
+			submitBtn.disabled = true;
+			submitBtn.textContent = "Saving...";
+			try {
+				await this.options.onSubmit({
+					body: trimmed,
+					anchor: this.anchorValue || undefined,
+					contextBefore: this.anchorValue ? this.options.contextBefore : undefined,
+					contextAfter: this.anchorValue ? this.options.contextAfter : undefined,
+					heading: this.options.heading,
+				});
+				this.close();
+			} catch (err) {
+				console.error("[Vault Comments] Failed saving comment:", err);
+				new Notice("Could not save comment. Check console for details.");
+				this.submitting = false;
+				submitBtn.disabled = false;
+				submitBtn.textContent = Platform.isMobile ? "Save" : "Add comment";
+			}
+		};
+
+		if (Platform.isMobile) {
+			this.modalEl.addClass("vc-hide-close-btn");
+			// Native iOS/Android sheet header: Cancel + Save stay pinned at the top, never behind the keyboard
+			const mobileHeader = contentEl.createDiv({ cls: "vc-modal-mobile-header" });
+			const cancelBtn = mobileHeader.createEl("button", {
+				text: "Cancel",
+				cls: "vc-btn-sm",
+				attr: { type: "button" },
+			});
+			cancelBtn.addEventListener("click", () => this.close());
+
+			mobileHeader.createEl("h3", {
+				text: this.anchorValue ? "Add comment" : "Note comment",
+				cls: "vc-modal-title",
+			});
+
+			submitBtn = mobileHeader.createEl("button", {
+				text: "Save",
+				cls: "mod-cta vc-btn-sm",
+				attr: { type: "button" },
+			});
+			submitBtn.addEventListener("click", () => {
+				void doSubmit();
+			});
+		} else {
+			contentEl.createEl("h3", {
+				text: this.anchorValue ? "Add comment on selection" : "Add comment",
+				cls: "vc-modal-title",
+			});
+		}
 
 		const metaRow = contentEl.createDiv({ cls: "vc-modal-meta" });
 		const authorPill = metaRow.createSpan({ cls: "vc-author-inline" });
@@ -88,14 +200,13 @@ export class NewCommentModal extends Modal {
 				this.anchorValue = "";
 				quoteWrap.remove();
 			});
-			// Keep reference used
 			void quoteBlock;
 		}
 
-		const textarea = contentEl.createEl("textarea", {
+		textarea = contentEl.createEl("textarea", {
 			cls: "vc-textarea",
 			attr: {
-				rows: "4",
+				rows: Platform.isMobile ? "3" : "4",
 				placeholder: "Write a comment (Markdown and [[wikilinks]] supported)...",
 			},
 		});
@@ -104,35 +215,6 @@ export class NewCommentModal extends Modal {
 			this.bodyValue = textarea.value;
 		});
 
-		const doSubmit = async () => {
-			if (this.submitting) return;
-			const trimmed = this.bodyValue.trim();
-			if (!trimmed) {
-				new Notice("Please enter a comment before saving.");
-				textarea.focus();
-				return;
-			}
-			this.submitting = true;
-			submitBtn.disabled = true;
-			submitBtn.textContent = "Saving...";
-			try {
-				await this.options.onSubmit({
-					body: trimmed,
-					anchor: this.anchorValue || undefined,
-					contextBefore: this.anchorValue ? this.options.contextBefore : undefined,
-					contextAfter: this.anchorValue ? this.options.contextAfter : undefined,
-					heading: this.options.heading,
-				});
-				this.close();
-			} catch (err) {
-				console.error("[Vault Comments] Failed saving comment:", err);
-				new Notice("Could not save comment. Check console for details.");
-				this.submitting = false;
-				submitBtn.disabled = false;
-				submitBtn.textContent = "Add comment";
-			}
-		};
-
 		textarea.addEventListener("keydown", (evt) => {
 			if ((evt.metaKey || evt.ctrlKey) && evt.key === "Enter") {
 				evt.preventDefault();
@@ -140,32 +222,39 @@ export class NewCommentModal extends Modal {
 			}
 		});
 
-		const actions = contentEl.createDiv({ cls: "vc-modal-actions" });
-		actions.createSpan({
-			text: "Tip: Ctrl/Cmd + Enter to post",
-			cls: "vc-hint-text",
-		});
+		if (!Platform.isMobile) {
+			const actions = contentEl.createDiv({ cls: "vc-modal-actions" });
+			actions.createSpan({
+				text: "Tip: Ctrl/Cmd + Enter to post",
+				cls: "vc-hint-text",
+			});
 
-		const btnGroup = actions.createDiv({ cls: "vc-btn-group" });
-		const cancelBtn = btnGroup.createEl("button", {
-			text: "Cancel",
-			attr: { type: "button" },
-		});
-		cancelBtn.addEventListener("click", () => this.close());
+			const btnGroup = actions.createDiv({ cls: "vc-btn-group" });
+			const cancelBtn = btnGroup.createEl("button", {
+				text: "Cancel",
+				attr: { type: "button" },
+			});
+			cancelBtn.addEventListener("click", () => this.close());
 
-		const submitBtn = btnGroup.createEl("button", {
-			text: "Add comment",
-			cls: "mod-cta",
-			attr: { type: "button" },
-		});
-		submitBtn.addEventListener("click", () => {
-			void doSubmit();
-		});
+			submitBtn = btnGroup.createEl("button", {
+				text: "Add comment",
+				cls: "mod-cta",
+				attr: { type: "button" },
+			});
+			submitBtn.addEventListener("click", () => {
+				void doSubmit();
+			});
+		}
 
 		window.setTimeout(() => textarea.focus(), 20);
 	}
 
 	onClose(): void {
+		this.modalEl.removeClass("vc-hide-close-btn");
+		if (this.cleanupMobileFit) {
+			this.cleanupMobileFit();
+			this.cleanupMobileFit = null;
+		}
 		this.contentEl.empty();
 	}
 }
@@ -185,6 +274,7 @@ export class ThreadDetailModal extends Modal {
 	private confirmDeleteThread = false;
 	private renderSeq = 0;
 	private replyDraft = "";
+	private cleanupMobileFit: (() => void) | null = null;
 
 	constructor(app: App, options: ThreadDetailModalOptions) {
 		super(app);
@@ -193,6 +283,7 @@ export class ThreadDetailModal extends Modal {
 
 	onOpen(): void {
 		this.contentEl.addClass("vc-modal", "vc-thread-modal");
+		this.cleanupMobileFit = attachMobileKeyboardFit(this.containerEl, this.modalEl);
 		this.unsubscribeStore = this.options.store.onChange((changedPath) => {
 			if (changedPath === this.options.notePath) {
 				void this.renderThread();
@@ -203,6 +294,10 @@ export class ThreadDetailModal extends Modal {
 
 	onClose(): void {
 		this.renderSeq += 1;
+		if (this.cleanupMobileFit) {
+			this.cleanupMobileFit();
+			this.cleanupMobileFit = null;
+		}
 		if (this.unsubscribeStore) {
 			this.unsubscribeStore();
 			this.unsubscribeStore = null;

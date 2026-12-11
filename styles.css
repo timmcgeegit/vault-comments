@@ -553,6 +553,67 @@ mark.vc-highlight-pulse {
 	gap: 12px;
 }
 
+.is-mobile .vc-modal-root.vc-hide-close-btn > .modal-close-button {
+	display: none;
+}
+
+.vc-modal-mobile-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding-bottom: 6px;
+	border-bottom: 1px solid var(--background-modifier-border);
+	flex-shrink: 0;
+}
+
+.vc-modal-mobile-header .vc-modal-title {
+	font-size: 15px;
+	text-align: center;
+	flex: 1;
+}
+
+.vc-modal .vc-quote-preview {
+	max-height: 5.5em;
+	overflow-y: auto;
+}
+
+.vc-mobile-modal-container {
+	align-items: flex-start !important;
+	justify-content: center;
+	bottom: auto !important;
+}
+
+.is-mobile .vc-modal-root {
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	margin-top: 0 !important;
+	margin-bottom: 0 !important;
+}
+
+.is-mobile .vc-modal-root .modal-content.vc-modal {
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	-webkit-overflow-scrolling: touch;
+}
+
+.is-mobile .vc-modal-root .modal-content.vc-thread-modal {
+	overflow: hidden;
+}
+
+.is-mobile .vc-thread-modal .vc-messages-list {
+	flex: 1;
+	min-height: 60px;
+	overflow-y: auto;
+	-webkit-overflow-scrolling: touch;
+}
+
+.is-mobile .vc-thread-modal .vc-reply-box {
+	flex-shrink: 0;
+}
+
 .vc-modal-title {
 	margin: 0;
 }
