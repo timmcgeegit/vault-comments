@@ -175,6 +175,7 @@ export interface ThreadDetailModalOptions {
 	threadId: string;
 	store: CommentStore;
 	getAuthorName: () => string;
+	onOpenSidebar?: () => void;
 }
 
 export class ThreadDetailModal extends Modal {
@@ -269,6 +270,18 @@ export class ThreadDetailModal extends Modal {
 						this.options.getAuthorName()
 					);
 				});
+
+				if (this.options.onOpenSidebar) {
+					const allBtn = headerActions.createEl("button", {
+						text: "All comments",
+						cls: "vc-btn-sm",
+						attr: { type: "button", title: "Open all comments in sidebar" },
+					});
+					allBtn.addEventListener("click", () => {
+						this.close();
+						this.options.onOpenSidebar?.();
+					});
+				}
 
 				const openFileBtn = headerActions.createEl("button", {
 					text: "Raw file",

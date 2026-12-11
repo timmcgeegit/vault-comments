@@ -470,11 +470,11 @@ function shouldSkipElement(el: Element | null): boolean {
 
 /**
  * Unwraps any previously injected `.vc-highlight` marks (including nested marks)
- * and removes `.vc-anchor-badge` badges inside `rootEl`.
+ * and removes any `.vc-anchor-badge` / `.vc-margin-indicator` elements inside `rootEl`.
  */
 export function clearHighlightsInElement(rootEl: HTMLElement): void {
-	const badges = rootEl.querySelectorAll(".vc-anchor-badge");
-	badges.forEach((badge) => badge.remove());
+	rootEl.querySelectorAll(".vc-anchor-badge, .vc-margin-indicator").forEach((el) => el.remove());
+	rootEl.querySelectorAll(".vc-margin-host").forEach((el) => el.classList.remove("vc-margin-host"));
 
 	const normalizedParents = new Set<Node>();
 	let mark = rootEl.querySelector("mark.vc-highlight");
@@ -581,8 +581,6 @@ export function highlightAnchorInElement(
 	const count = thread.messages.length;
 	const tooltip = `${firstAuthor} (${count} ${count === 1 ? "comment" : "comments"}) — click to open`;
 
-	let lastMark: HTMLElement | null = null;
-
 	// Iterate in reverse so splitting text nodes doesn't invalidate earlier entries
 	for (let i = affected.length - 1; i >= 0; i--) {
 		const entry = affected[i];
@@ -628,40 +626,6 @@ export function highlightAnchorInElement(
 				onClick(thread.id);
 			}
 		});
-
-		if (lastMark === null) {
-			lastMark = mark;
-		}
-	}
-
-	if (lastMark) {
-		// Never nest an interactive <button> inside an <a> link; place the badge after the link instead.
-		// Also never insert directly into structural table/list containers like <tr> or <ul>.
-		const linkAncestor = lastMark.closest("a");
-		const anchorTarget: Element =
-			linkAncestor &&
-			!(linkAncestor.parentElement && STRUCTURAL_PARENT_TAGS.has(linkAncestor.parentElement.tagName))
-				? linkAncestor
-				: lastMark;
-		const badgeParent = anchorTarget.parentNode;
-		if (
-			badgeParent &&
-			!(badgeParent instanceof Element && STRUCTURAL_PARENT_TAGS.has(badgeParent.tagName))
-		) {
-			const badge = document.createElement("button");
-			badge.type = "button";
-			badge.className = `vc-anchor-badge ${statusClass}`;
-			badge.dataset.vcThreadId = thread.id;
-			badge.textContent = count > 1 ? `💬 ${count}` : "💬";
-			badge.title = tooltip;
-			badge.setAttribute("aria-label", tooltip);
-			badge.addEventListener("click", (evt) => {
-				evt.preventDefault();
-				evt.stopPropagation();
-				onClick(thread.id);
-			});
-			badgeParent.insertBefore(badge, anchorTarget.nextSibling);
-		}
 	}
 
 	return true;

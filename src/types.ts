@@ -43,11 +43,10 @@ export interface VaultCommentsSettings {
 	useDeviceLocalAuthor: boolean;
 	storageMode: StorageMode;
 	commentsFolder: string;
-	showInReadingMode: boolean;
 	highlightAnchors: boolean;
+	showMarginIcons: boolean;
+	showSelectionChip: boolean;
 	showResolvedByDefault: boolean;
-	alwaysShowReadingBar: boolean;
-	expandReadingPanelByDefault: boolean;
 	syncOnRename: boolean;
 }
 
@@ -58,10 +57,9 @@ export const DEFAULT_SETTINGS: VaultCommentsSettings = {
 	useDeviceLocalAuthor: false,
 	storageMode: "folder",
 	commentsFolder: "_comments",
-	showInReadingMode: true,
 	highlightAnchors: true,
+	showMarginIcons: true,
+	showSelectionChip: true,
 	showResolvedByDefault: false,
-	alwaysShowReadingBar: false,
-	expandReadingPanelByDefault: false,
 	syncOnRename: true,
 };

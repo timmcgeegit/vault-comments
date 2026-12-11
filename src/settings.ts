@@ -149,24 +149,12 @@ export class VaultCommentsSettingTab extends PluginSettingTab {
 					})
 			);
 
-		// Reading Mode section
-		containerEl.createEl("h3", { text: "Reading Mode & display" });
+		// Display & interaction section
+		containerEl.createEl("h3", { text: "Highlights & navigation" });
 
 		new Setting(containerEl)
-			.setName("Show comments in Reading Mode")
-			.setDesc("Render comments directly inside Reading View on desktop and mobile.")
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.showInReadingMode)
-					.onChange(async (value) => {
-						this.plugin.settings.showInReadingMode = value;
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Highlight anchored text in Reading Mode")
-			.setDesc("Highlight quoted text inline with a clickable comment badge in Reading View.")
+			.setName("Highlight anchored text")
+			.setDesc("Underline and tint quoted text inline in both Reading Mode and Live Preview.")
 			.addToggle((toggle) =>
 				toggle
 					.setValue(this.plugin.settings.highlightAnchors)
@@ -177,41 +165,37 @@ export class VaultCommentsSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl)
-			.setName("Show resolved threads by default")
-			.setDesc("Include resolved threads in Reading Mode by default (always toggleable per note).")
+			.setName("Show right-margin comment icons (Desktop)")
+			.setDesc("Place a minimal monochrome comment icon in the right margin beside commented lines in Reading Mode.")
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.showMarginIcons)
+					.onChange(async (value) => {
+						this.plugin.settings.showMarginIcons = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Show selection comment chip")
+			.setDesc("Display a compact Comment pill below highlighted text in Reading Mode and Live Preview (recommended for mobile).")
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.showSelectionChip)
+					.onChange(async (value) => {
+						this.plugin.settings.showSelectionChip = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Highlight resolved threads")
+			.setDesc("Keep subtle green highlights on resolved threads in the note.")
 			.addToggle((toggle) =>
 				toggle
 					.setValue(this.plugin.settings.showResolvedByDefault)
 					.onChange(async (value) => {
 						this.plugin.settings.showResolvedByDefault = value;
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Always show Reading Mode bar")
-			.setDesc(
-				"Show the compact Reading Mode comments header even on notes with 0 comments so you can add a comment in one tap."
-			)
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.alwaysShowReadingBar)
-					.onChange(async (value) => {
-						this.plugin.settings.alwaysShowReadingBar = value;
-						await this.plugin.saveSettings();
-					})
-			);
-
-		new Setting(containerEl)
-			.setName("Expand Reading Mode panel by default")
-			.setDesc(
-				"Keep the Reading Mode panel expanded when opening notes with comments. Leaving this off keeps a compact sticky navigation bar so adding comments never shifts your reading position."
-			)
-			.addToggle((toggle) =>
-				toggle
-					.setValue(this.plugin.settings.expandReadingPanelByDefault)
-					.onChange(async (value) => {
-						this.plugin.settings.expandReadingPanelByDefault = value;
 						await this.plugin.saveSettings();
 					})
 			);

@@ -2,18 +2,27 @@ import {
 	type Editor,
 	MarkdownView,
 	Notice,
+	Platform,
 	Plugin,
 	TAbstractFile,
 	TFile,
 	type WorkspaceLeaf,
 } from "obsidian";
 import { findAnchorInMarkdownSource, offsetToLineNumber } from "./anchor";
+import {
+	createEditorHighlightsExtension,
+	refreshEditorHighlightsEffect,
+} from "./editorHighlights";
 import { NewCommentModal, ThreadDetailModal } from "./modals";
 import { normalizeVaultPath } from "./paths";
 import {
 	ReadingViewController,
 	extractPreviewSelectionContext,
 } from "./readingView";
+import {
+	SelectionChipController,
+	type CapturedSelectionContext,
+} from "./selectionChip";
 import { VaultCommentsSettingTab } from "./settings";
 import { CommentsSidebarView, VIEW_TYPE_COMMENTS } from "./sidebarView";
 import { CommentStore } from "./store";
@@ -23,17 +32,17 @@ import {
 	type VaultCommentsSettings,
 } from "./types";
 
-interface SelectionContext {
-	anchor: string;
-	contextBefore?: string;
-	contextAfter?: string;
-	heading?: string;
+interface CmDispatchHost {
+	cm?: {
+		dispatch?: (spec: { effects: unknown }) => void;
+	};
 }
 
 export default class VaultCommentsPlugin extends Plugin {
 	settings: VaultCommentsSettings = { ...DEFAULT_SETTINGS };
 	store!: CommentStore;
 	readingView!: ReadingViewController;
+	selectionChip!: SelectionChipController;
 
 	private headerButtons = new WeakMap<MarkdownView, HTMLElement>();
 	private unsubscribeStore: (() => void) | null = null;
@@ -45,22 +54,40 @@ export default class VaultCommentsPlugin extends Plugin {
 
 		this.readingView = new ReadingViewController(this.app, this.store, {
 			getSettings: () => this.settings,
-			getAuthorName: () => this.getAuthorName(),
 			onOpenThread: (notePath, threadId) => this.openThread(notePath, threadId),
-			onAddCommentFromReading: (notePath, selection) =>
-				this.openNewCommentModal(notePath, selection),
-			onOpenSidebar: () => {
-				void this.activateSidebarView();
-			},
 			onJumpToAnchor: (notePath, thread) => this.jumpToAnchor(notePath, thread),
 		});
 
-		// Register Reading Mode post-processor (handles inline anchor highlights across scrolled sections)
+		this.selectionChip = new SelectionChipController(this.app, this.store, {
+			getSettings: () => this.settings,
+			extractEditorSelection: (view) =>
+				view.editor ? this.extractEditorSelectionContext(view.editor) : null,
+			hasVisibleSidebar: () => this.findVisibleSidebarLeaf() !== null,
+			onAddComment: (notePath, selection) => this.openNewCommentModal(notePath, selection),
+			onOpenThread: (notePath, threadId) => this.openThread(notePath, threadId),
+		});
+		this.selectionChip.mount();
+
+		// Register Reading Mode post-processor (handles inline anchor highlights & right-margin icons)
 		this.registerMarkdownPostProcessor(async (el, ctx) => {
 			await this.readingView.postProcessSection(el, ctx);
 		});
 
-		// Register Comments Sidebar view (Desktop + Mobile right drawer)
+		// Register CodeMirror 6 extension for Live Preview / Edit Mode inline highlights (Desktop + Mobile)
+		this.registerEditorExtension(
+			createEditorHighlightsExtension({
+				store: this.store,
+				getSettings: () => this.settings,
+				onPassiveFocusThread: (notePath, threadId) => {
+					const visibleSidebar = this.findVisibleSidebarLeaf();
+					if (visibleSidebar && visibleSidebar.view instanceof CommentsSidebarView) {
+						void visibleSidebar.view.focusThread(notePath, threadId);
+					}
+				},
+			})
+		);
+
+		// Register Comments Sidebar view (Desktop right sidedock + Mobile right drawer)
 		this.registerView(
 			VIEW_TYPE_COMMENTS,
 			(leaf: WorkspaceLeaf) =>
@@ -90,7 +117,10 @@ export default class VaultCommentsPlugin extends Plugin {
 				const active = this.getActiveMarkdownContext();
 				if (!active) return false;
 				if (!checking) {
-					const selection = this.captureSelectionContext(active.view);
+					const selection =
+						this.captureSelectionContext(active.view) ??
+						this.selectionChip.getRecentSelection(active.notePath);
+					this.selectionChip.clearRecentSelection();
 					this.openNewCommentModal(active.notePath, selection ?? undefined);
 				}
 				return true;
@@ -161,7 +191,7 @@ export default class VaultCommentsPlugin extends Plugin {
 			},
 		});
 
-		// Editor context menu (Right-click / Mobile selection menu)
+		// Editor context menu (Desktop right-click / mobile menu)
 		this.registerEvent(
 			this.app.workspace.on("editor-menu", (menu, editor, info) => {
 				const file = info.file;
@@ -212,35 +242,42 @@ export default class VaultCommentsPlugin extends Plugin {
 			})
 		);
 
-		// React to store changes by updating open Reading Mode views
+		// React to store changes by updating Reading Mode highlights, Live Preview highlights, and header badges
 		this.unsubscribeStore = this.store.onChange((notePath) => {
 			void this.readingView.refreshViewsForNote(notePath, true);
+			this.refreshEditorHighlights(notePath);
+			void this.updateHeaderBadgesForNote(notePath);
 		});
 
-		// Workspace lifecycle listeners for Reading Mode banner, sidebar sync, and view header action
+		// Workspace lifecycle listeners
 		this.registerEvent(
 			this.app.workspace.on("active-leaf-change", (leaf) => {
+				this.selectionChip.hide();
 				if (leaf?.view instanceof MarkdownView && leaf.view.file) {
 					this.ensureViewHeaderAction(leaf.view);
 					const notePath = normalizeVaultPath(leaf.view.file.path);
 					this.notifySidebarsActiveNote(notePath);
-					this.readingView.schedulePanelRefresh(notePath);
+					void this.updateHeaderBadge(leaf.view);
+					this.readingView.scheduleMarginSync(notePath);
 				}
 			})
 		);
 
 		this.registerEvent(
 			this.app.workspace.on("file-open", (file) => {
+				this.selectionChip.hide();
 				if (file && file.extension === "md") {
 					const notePath = normalizeVaultPath(file.path);
 					this.notifySidebarsActiveNote(notePath);
-					this.readingView.schedulePanelRefresh(notePath);
+					void this.updateHeaderBadgesForNote(notePath);
+					this.readingView.scheduleMarginSync(notePath);
 				}
 			})
 		);
 
 		this.registerEvent(
 			this.app.workspace.on("layout-change", () => {
+				this.selectionChip.hide();
 				this.decorateAllMarkdownViews();
 				void this.readingView.refreshViewsForNote(undefined, false);
 			})
@@ -250,7 +287,8 @@ export default class VaultCommentsPlugin extends Plugin {
 			// Clear any negative cache entries recorded before Obsidian finished indexing the vault
 			this.store.clearCache();
 			this.decorateAllMarkdownViews();
-			void this.readingView.refreshViewsForNote(undefined, true, true);
+			void this.readingView.refreshViewsForNote(undefined, true);
+			this.refreshEditorHighlights();
 		});
 	}
 
@@ -259,6 +297,7 @@ export default class VaultCommentsPlugin extends Plugin {
 			this.unsubscribeStore();
 			this.unsubscribeStore = null;
 		}
+		this.selectionChip?.destroy();
 		this.readingView?.cleanup();
 
 		// Remove injected header buttons cleanly
@@ -329,10 +368,29 @@ export default class VaultCommentsPlugin extends Plugin {
 	}
 
 	refreshAllViews(): void {
-		void this.readingView.refreshViewsForNote(undefined, true, true);
+		void this.readingView.refreshViewsForNote(undefined, true);
+		this.refreshEditorHighlights();
+		void this.updateHeaderBadgesForNote();
 		this.app.workspace.getLeavesOfType(VIEW_TYPE_COMMENTS).forEach((leaf) => {
 			if (leaf.view instanceof CommentsSidebarView) {
 				void leaf.view.render();
+			}
+		});
+	}
+
+	private refreshEditorHighlights(targetNotePath?: string): void {
+		const normalizedTarget = targetNotePath ? normalizeVaultPath(targetNotePath) : null;
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (!(leaf.view instanceof MarkdownView)) return;
+			const file = leaf.view.file;
+			if (!file || file.extension !== "md") return;
+			if (normalizedTarget && normalizeVaultPath(file.path) !== normalizedTarget) return;
+
+			const cm = (leaf.view.editor as unknown as CmDispatchHost | undefined)?.cm;
+			try {
+				cm?.dispatch?.({ effects: refreshEditorHighlightsEffect.of(undefined) });
+			} catch {
+				// Ignore if editor is not mounted
 			}
 		});
 	}
@@ -341,6 +399,7 @@ export default class VaultCommentsPlugin extends Plugin {
 		this.app.workspace.iterateAllLeaves((leaf) => {
 			if (leaf.view instanceof MarkdownView) {
 				this.ensureViewHeaderAction(leaf.view);
+				void this.updateHeaderBadge(leaf.view);
 			}
 		});
 	}
@@ -349,32 +408,63 @@ export default class VaultCommentsPlugin extends Plugin {
 		if (this.headerButtons.has(view)) return;
 		if (typeof view.addAction !== "function") return;
 
-		let pendingSelection: SelectionContext | null = null;
-		const btn = view.addAction("message-square-plus", "Add comment", () => {
-			const file = view.file;
-			if (!file || file.extension !== "md") return;
-			const notePath = normalizeVaultPath(file.path);
-			if (this.store.isCommentFile(notePath)) {
-				new Notice("Cannot add comments to a .comments.md file.");
-				return;
-			}
-			const selection = pendingSelection ?? this.captureSelectionContext(view);
-			pendingSelection = null;
-			this.openNewCommentModal(notePath, selection ?? undefined);
+		const btn = view.addAction("message-square", "Vault Comments", () => {
+			void this.toggleSidebarView(view.file ? normalizeVaultPath(view.file.path) : undefined);
 		});
-
-		// Capture selection before clicking the header button clears Reading Mode DOM selection
-		const captureBeforeClick = () => {
-			const sel = this.captureSelectionContext(view);
-			if (sel) {
-				pendingSelection = sel;
-			}
-		};
-		btn.addEventListener("pointerdown", captureBeforeClick);
-		btn.addEventListener("mousedown", captureBeforeClick);
-		btn.addEventListener("touchstart", captureBeforeClick, { passive: true });
+		btn.classList.add("vc-header-comments-btn");
+		const badge = btn.createSpan({ cls: "vc-header-badge" });
+		badge.style.display = "none";
 
 		this.headerButtons.set(view, btn);
+	}
+
+	private async updateHeaderBadge(view: MarkdownView): Promise<void> {
+		const btn = this.headerButtons.get(view);
+		if (!btn) return;
+		const badge = btn.querySelector<HTMLElement>(".vc-header-badge");
+		if (!badge) return;
+
+		const file = view.file;
+		if (!file || file.extension !== "md") {
+			badge.style.display = "none";
+			btn.setAttribute("aria-label", "Vault Comments");
+			return;
+		}
+		const notePath = normalizeVaultPath(file.path);
+		if (this.store.isCommentFile(notePath)) {
+			badge.style.display = "none";
+			return;
+		}
+
+		const threads = await this.store.getThreadsForNote(notePath);
+		if (!view.file || normalizeVaultPath(view.file.path) !== notePath) return;
+
+		const openCount = threads.filter((t) => t.status === "open").length;
+		if (openCount > 0) {
+			badge.textContent = openCount > 99 ? "99+" : String(openCount);
+			badge.style.display = "inline-flex";
+			btn.setAttribute(
+				"aria-label",
+				`Vault Comments (${openCount} open)`
+			);
+		} else {
+			badge.style.display = "none";
+			btn.setAttribute("aria-label", "Vault Comments");
+		}
+	}
+
+	private async updateHeaderBadgesForNote(targetNotePath?: string): Promise<void> {
+		const normalizedTarget = targetNotePath ? normalizeVaultPath(targetNotePath) : null;
+		const tasks: Promise<void>[] = [];
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (!(leaf.view instanceof MarkdownView)) return;
+			const file = leaf.view.file;
+			if (!file) return;
+			if (!normalizedTarget || normalizeVaultPath(file.path) === normalizedTarget) {
+				tasks.push(this.updateHeaderBadge(leaf.view));
+			}
+		});
+		await Promise.all(tasks);
 	}
 
 	private getActiveMarkdownContext(): { view: MarkdownView; notePath: string } | null {
@@ -389,7 +479,7 @@ export default class VaultCommentsPlugin extends Plugin {
 		return { view, notePath };
 	}
 
-	private captureSelectionContext(view: MarkdownView): SelectionContext | null {
+	private captureSelectionContext(view: MarkdownView): CapturedSelectionContext | null {
 		const mode = typeof view.getMode === "function" ? view.getMode() : "source";
 		if (mode === "source") {
 			return view.editor ? this.extractEditorSelectionContext(view.editor) : null;
@@ -399,7 +489,7 @@ export default class VaultCommentsPlugin extends Plugin {
 		return extractPreviewSelectionContext(view);
 	}
 
-	private extractEditorSelectionContext(editor: Editor): SelectionContext | null {
+	private extractEditorSelectionContext(editor: Editor): CapturedSelectionContext | null {
 		const selected = editor.getSelection();
 		const trimmed = selected.trim();
 		if (!trimmed) return null;
@@ -435,12 +525,13 @@ export default class VaultCommentsPlugin extends Plugin {
 		};
 	}
 
-	openNewCommentModal(notePath: string, selection?: SelectionContext): void {
+	openNewCommentModal(notePath: string, selection?: CapturedSelectionContext): void {
 		const normalized = normalizeVaultPath(notePath);
 		if (this.store.isCommentFile(normalized)) {
 			new Notice("Cannot comment on a .comments.md file.");
 			return;
 		}
+		this.selectionChip.hide();
 
 		const modal = new NewCommentModal(this.app, {
 			notePath: normalized,
@@ -467,34 +558,73 @@ export default class VaultCommentsPlugin extends Plugin {
 	}
 
 	openThreadDetailModal(notePath: string, threadId: string): void {
+		this.selectionChip.hide();
 		const modal = new ThreadDetailModal(this.app, {
 			notePath: normalizeVaultPath(notePath),
 			threadId,
 			store: this.store,
 			getAuthorName: () => this.getAuthorName(),
+			onOpenSidebar: () => {
+				void this.activateSidebarView(notePath);
+			},
 		});
 		modal.open();
 	}
 
 	/**
-	 * Opens a thread when clicked from an inline highlight or Reading Mode card:
-	 * - If the Comments Sidebar is already open and visible on desktop, focuses the thread there.
-	 * - Otherwise opens the mobile-friendly ThreadDetailModal directly.
+	 * Returns the Comments Sidebar leaf ONLY if it is genuinely open and visible on screen
+	 * (accounts for Obsidian Mobile's off-screen right drawer and collapsed sidedocks).
+	 */
+	private findVisibleSidebarLeaf(): WorkspaceLeaf | null {
+		const sidebarLeaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_COMMENTS);
+		return (
+			sidebarLeaves.find((leaf) => {
+				const root = leaf.getRoot();
+				if (root === this.app.workspace.rightSplit && this.app.workspace.rightSplit?.collapsed) {
+					return false;
+				}
+				if (root === this.app.workspace.leftSplit && this.app.workspace.leftSplit?.collapsed) {
+					return false;
+				}
+				const el = leaf.view.containerEl;
+				if (!el || el.offsetParent === null) return false;
+				const rect = el.getBoundingClientRect();
+				return (
+					rect.width > 120 &&
+					rect.height > 120 &&
+					rect.right > 20 &&
+					rect.left < window.innerWidth - 20
+				);
+			}) ?? null
+		);
+	}
+
+	/**
+	 * Opens a thread when clicked from an inline highlight or right-margin icon:
+	 * - On Mobile: opens the touch-friendly ThreadDetailModal directly (avoiding off-screen drawer traps).
+	 * - On Desktop: focuses the thread in the Comments Sidebar (opening the sidebar if closed).
 	 */
 	openThread(notePath: string, threadId: string): void {
 		const normalized = normalizeVaultPath(notePath);
-		const sidebarLeaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_COMMENTS);
-		const visibleSidebar = sidebarLeaves.find((leaf) => {
-			const el = leaf.view.containerEl;
-			return el && el.offsetParent !== null && el.getBoundingClientRect().width > 120;
-		});
 
+		if (Platform.isMobile) {
+			this.openThreadDetailModal(normalized, threadId);
+			return;
+		}
+
+		const visibleSidebar = this.findVisibleSidebarLeaf();
 		if (visibleSidebar && visibleSidebar.view instanceof CommentsSidebarView) {
 			void visibleSidebar.view.focusThread(normalized, threadId);
 			return;
 		}
 
-		this.openThreadDetailModal(normalized, threadId);
+		// Desktop: open the Comments Sidebar beside the note and focus this thread
+		void this.activateSidebarView(normalized).then(() => {
+			const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_COMMENTS)[0];
+			if (leaf && leaf.view instanceof CommentsSidebarView) {
+				void leaf.view.focusThread(normalized, threadId);
+			}
+		});
 	}
 
 	jumpToAnchor(notePath: string, thread: CommentThread): void {
@@ -516,6 +646,11 @@ export default class VaultCommentsPlugin extends Plugin {
 		const mode = typeof view.getMode === "function" ? view.getMode() : "source";
 		this.readingView.setActiveNavThread(normalized, thread.id);
 
+		// On Mobile, collapse the right drawer after jumping so the user immediately sees the note
+		if (Platform.isMobile && this.app.workspace.rightSplit && !this.app.workspace.rightSplit.collapsed) {
+			this.app.workspace.rightSplit.collapse();
+		}
+
 		// In Reading Mode, jump directly to mounted highlight or scroll Obsidian's virtualized preview to the line first
 		if (mode === "preview") {
 			const sizer = view.containerEl.querySelector<HTMLElement>(
@@ -535,7 +670,6 @@ export default class VaultCommentsPlugin extends Plugin {
 				if (match) {
 					const line = offsetToLineNumber(view.data, match.start);
 					view.previewMode.applyScroll(Math.max(0, line - 3));
-					// Once Obsidian mounts & highlights the scrolled-in section, center and pulse it
 					const tryHighlight = (retriesLeft: number) => {
 						const liveSizer = view.containerEl.querySelector<HTMLElement>(
 							".markdown-preview-view .markdown-preview-sizer"
@@ -577,7 +711,19 @@ export default class VaultCommentsPlugin extends Plugin {
 		}
 	}
 
-	async activateSidebarView(): Promise<void> {
+	async toggleSidebarView(notePath?: string): Promise<void> {
+		const visible = this.findVisibleSidebarLeaf();
+		if (visible) {
+			const root = visible.getRoot();
+			if (root === this.app.workspace.rightSplit && !this.app.workspace.rightSplit.collapsed) {
+				this.app.workspace.rightSplit.collapse();
+				return;
+			}
+		}
+		await this.activateSidebarView(notePath);
+	}
+
+	async activateSidebarView(notePath?: string): Promise<void> {
 		const { workspace } = this.app;
 		let leaf: WorkspaceLeaf | null = workspace.getLeavesOfType(VIEW_TYPE_COMMENTS)[0] ?? null;
 		let created = false;
@@ -590,9 +736,13 @@ export default class VaultCommentsPlugin extends Plugin {
 		}
 		if (leaf) {
 			await workspace.revealLeaf(leaf);
-			if (!created && leaf.view instanceof CommentsSidebarView) {
-				leaf.view.syncActiveNote();
-				await leaf.view.render();
+			if (leaf.view instanceof CommentsSidebarView) {
+				if (notePath) {
+					leaf.view.setActiveNote(notePath);
+				} else if (!created) {
+					leaf.view.syncActiveNote();
+					await leaf.view.render();
+				}
 			}
 		}
 	}

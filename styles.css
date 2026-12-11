@@ -1,24 +1,30 @@
 /* Vault Comments — Desktop & Mobile styles using Obsidian theme tokens */
 
-/* Inline anchor highlights in Reading Mode */
-mark.vc-highlight {
-	background-color: hsla(45, 95%, 55%, 0.28);
+/* Inline anchor highlights (Reading Mode + Live Preview) */
+mark.vc-highlight,
+.vc-cm-highlight {
+	background-color: hsla(45, 95%, 55%, 0.24);
 	color: inherit;
-	border-bottom: 2px solid hsla(40, 90%, 48%, 0.75);
-	border-radius: 3px;
-	padding: 0 2px;
-	cursor: pointer;
+	border-bottom: 2px solid hsla(40, 90%, 48%, 0.72);
+	border-radius: 2px;
 	transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+mark.vc-highlight {
+	padding: 0 1px;
+	cursor: pointer;
+	touch-action: manipulation;
 }
 
 mark.vc-highlight:hover,
 mark.vc-highlight:focus-visible {
-	background-color: hsla(45, 95%, 55%, 0.45);
+	background-color: hsla(45, 95%, 55%, 0.42);
 	outline: none;
 }
 
-mark.vc-highlight-resolved {
-	background-color: hsla(145, 55%, 45%, 0.16);
+mark.vc-highlight-resolved,
+.vc-cm-highlight.vc-highlight-resolved {
+	background-color: hsla(145, 55%, 45%, 0.14);
 	border-bottom: 1px dashed hsla(145, 55%, 45%, 0.55);
 }
 
@@ -26,62 +32,136 @@ mark.vc-highlight-pulse {
 	box-shadow: 0 0 0 3px var(--interactive-accent);
 }
 
-.vc-anchor-badge {
-	display: inline-flex;
-	align-items: center;
-	gap: 2px;
-	margin-left: 3px;
-	padding: 0 5px;
-	height: 1.35em;
-	font-size: 0.72em;
-	line-height: 1;
-	vertical-align: middle;
-	border-radius: 999px;
-	border: 1px solid var(--background-modifier-border);
-	background: var(--background-secondary);
-	box-shadow: none;
-	color: var(--text-normal);
-	cursor: pointer;
-}
-
-.vc-anchor-badge:hover {
-	border-color: var(--interactive-accent);
-	background: var(--background-modifier-hover);
-}
-
-.vc-anchor-badge.vc-highlight-resolved {
-	opacity: 0.7;
-}
-
-/* Reading Mode collapsible panel */
-.vc-reading-panel {
-	margin: 0 0 18px 0;
-	border: 1px solid var(--background-modifier-border);
-	border-radius: var(--radius-m, 8px);
-	background: var(--background-secondary);
-	overflow: hidden;
-}
-
-.vc-reading-panel.vc-reading-panel-collapsed {
-	position: sticky;
-	top: 0;
-	z-index: 15;
-	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
-}
-
-.vc-reading-panel.vc-reading-panel-expanded {
+/* Right-margin comment icon (Desktop Reading Mode, no inline emoji) */
+.vc-margin-host {
 	position: relative;
 }
 
-.vc-reading-bar {
-	display: flex;
-	flex-wrap: wrap;
+.vc-margin-indicator {
+	position: absolute;
+	right: -30px;
+	display: inline-flex;
 	align-items: center;
-	justify-content: space-between;
-	gap: 8px;
-	padding: 6px 10px;
+	justify-content: center;
+	gap: 2px;
+	min-width: 22px;
+	height: 22px;
+	padding: 0 4px;
+	border: 1px solid transparent;
+	border-radius: 999px;
+	background: transparent;
+	box-shadow: none;
+	color: var(--text-faint);
+	cursor: pointer;
+	z-index: 5;
+	transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
 }
 
+.vc-margin-indicator:hover,
+.vc-margin-indicator:focus-visible {
+	color: var(--interactive-accent);
+	background: var(--background-secondary);
+	border-color: var(--background-modifier-border);
+	outline: none;
+}
+
+.vc-margin-indicator.vc-highlight-resolved {
+	opacity: 0.6;
+}
+
+.vc-margin-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.vc-margin-icon svg {
+	width: 13px;
+	height: 13px;
+}
+
+.vc-margin-count {
+	font-size: 10px;
+	font-weight: 600;
+	line-height: 1;
+	font-variant-numeric: tabular-nums;
+}
+
+.is-mobile .vc-margin-indicator {
+	display: none;
+}
+
+/* View header action button with live open-comment count badge */
+.vc-header-comments-btn {
+	position: relative;
+}
+
+.vc-header-badge {
+	position: absolute;
+	top: 1px;
+	right: 0;
+	min-width: 14px;
+	height: 14px;
+	padding: 0 3px;
+	border-radius: 999px;
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+	font-size: 9px;
+	font-weight: 700;
+	line-height: 14px;
+	align-items: center;
+	justify-content: center;
+	pointer-events: none;
+	font-variant-numeric: tabular-nums;
+}
+
+/* Floating below-highlight selection chip (Mobile + Desktop) */
+.vc-selection-chip {
+	position: fixed;
+	z-index: 1000;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 12px;
+	height: auto;
+	min-height: 32px;
+	border-radius: 999px;
+	border: 1px solid var(--background-modifier-border);
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
+	font-size: 12.5px;
+	font-weight: 600;
+	line-height: 1;
+	box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+	cursor: pointer;
+	touch-action: manipulation;
+	-webkit-user-select: none;
+	user-select: none;
+}
+
+.vc-selection-chip:hover,
+.vc-selection-chip:active {
+	filter: brightness(1.06);
+}
+
+.vc-selection-chip-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.vc-selection-chip-icon svg {
+	width: 14px;
+	height: 14px;
+}
+
+.is-mobile .vc-selection-chip {
+	min-height: 36px;
+	padding: 7px 14px;
+	font-size: 13.5px;
+}
+
+/* Sidebar navigation controls & heading pills */
 .vc-nav-group {
 	display: inline-flex;
 	align-items: center;
@@ -95,14 +175,6 @@ mark.vc-highlight-pulse {
 	line-height: 1;
 }
 
-.vc-nav-counter {
-	font-size: 11px;
-	font-variant-numeric: tabular-nums;
-	color: var(--text-muted);
-	padding: 0 3px;
-	user-select: none;
-}
-
 .vc-heading-pill {
 	font-size: 11px;
 	color: var(--text-muted);
@@ -113,50 +185,6 @@ mark.vc-highlight-pulse {
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
-}
-
-.vc-reading-toggle {
-	display: inline-flex;
-	align-items: center;
-	gap: 6px;
-	border: none;
-	background: transparent;
-	box-shadow: none;
-	padding: 2px 4px;
-	color: var(--text-normal);
-	font-weight: 600;
-	font-size: var(--font-ui-small, 13px);
-	cursor: pointer;
-}
-
-.vc-reading-toggle:hover {
-	color: var(--interactive-accent);
-	background: transparent;
-}
-
-.vc-chevron {
-	display: inline-block;
-	width: 12px;
-	text-align: center;
-	color: var(--text-muted);
-}
-
-.vc-reading-actions {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: 6px;
-}
-
-.vc-reading-thread-list {
-	display: flex;
-	flex-direction: column;
-	gap: 10px;
-	padding: 10px 12px 12px 12px;
-	border-top: 1px solid var(--background-modifier-border);
-	max-height: 45vh;
-	overflow-y: auto;
-	overscroll-behavior: contain;
 }
 
 /* Thread cards (shared by Reading Mode panel and Sidebar) */
@@ -599,17 +627,6 @@ mark.vc-highlight-pulse {
 	min-height: 34px;
 	padding: 6px 12px;
 	font-size: 13px;
-}
-
-.is-mobile .vc-reading-toggle {
-	min-height: 36px;
-	font-size: 14px;
-}
-
-.is-mobile .vc-anchor-badge {
-	min-height: 24px;
-	padding: 2px 7px;
-	font-size: 12px;
 }
 
 .is-mobile .vc-textarea {
